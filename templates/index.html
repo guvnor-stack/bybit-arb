@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Bybit All-Market Arbitrage & Live Demo</title>
+  <title>Polymarket 5m & 15m Arbitrage Scanner + Demo</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -12,251 +12,184 @@
 
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
       <div>
-        <h1 class="text-2xl font-bold text-emerald-400">Bybit All-Market Arbitrage & Live Freestyle Demo</h1>
-        <p class="text-xs text-slate-400">Scans USDC + BTC + ETH Triangles • Sorted by Highest Spread • Anti-Reset Inputs</p>
+        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Arbitrage Scanner + Live Demo</h1>
+        <p class="text-xs text-slate-400">Live BTC • ETH • SOL • XRP Windows • Real Nov 2026 Taker Fees vs 0% Maker Spreads</p>
       </div>
-      <div class="flex flex-wrap items-center gap-2">
-        <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">Ping: -- ms</span>
-        <span id="triBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-sky-300">Routes: --</span>
-        <span id="volBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-amber-300">Low-Vol Blocked: 0</span>
-        <button onclick="toggleDemoFreestyle()" id="demoBtn" class="px-4 py-2 rounded-lg font-bold bg-emerald-600 transition text-sm">
-          Loading...
-        </button>
+      <div class="flex items-center gap-2">
+        <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">Poly Ping: -- ms</span>
+        <button onclick="toggleDemo()" id="demoBtn" class="px-4 py-2 rounded-lg font-bold bg-emerald-600 text-sm">Loading...</button>
       </div>
     </div>
 
+    <!-- Demo Account + Settings -->
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
-      <div class="lg:col-span-3 bg-slate-900 border border-emerald-500/30 rounded-xl p-4">
+      <div class="lg:col-span-3 bg-slate-900 border border-sky-500/30 rounded-xl p-4">
         <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
-          <div>
-            <h2 class="text-sm font-bold uppercase tracking-wider text-emerald-400">Live Freestyle Demo Account</h2>
-            <p class="text-xs text-slate-400">100% Real-Time Bybit Order Books & Fees</p>
-          </div>
+          <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">5m / 15m Live Demo Wallet (Auto-Settles at Window End)</h2>
           <div class="flex items-center gap-2">
-            <input id="resetBalInput" type="number" value="100" class="w-24 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
-            <button onclick="resetDemo()" class="px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded text-xs font-semibold">Reset Demo $</button>
+            <input id="resetBalInput" type="number" value="100" class="w-20 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
+            <button onclick="resetDemo()" class="px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded text-xs font-semibold">Reset $</button>
           </div>
         </div>
-        <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mb-4">
-          <div class="bg-slate-950/60 p-3 rounded-lg border border-slate-800">
-            <div class="text-xs text-slate-400">Demo Equity</div>
-            <div id="demoEquity" class="text-lg font-bold text-white">$100.00</div>
-          </div>
-          <div class="bg-slate-950/60 p-3 rounded-lg border border-slate-800">
-            <div class="text-xs text-slate-400">Net Simulated PnL</div>
-            <div id="demoPnl" class="text-lg font-bold text-emerald-400">$0.00</div>
-          </div>
-          <div class="bg-slate-950/60 p-3 rounded-lg border border-slate-800">
-            <div class="text-xs text-slate-400">Free / Locked</div>
-            <div id="demoFreeLocked" class="text-sm font-semibold text-slate-200">$100 / $0</div>
-          </div>
-          <div class="bg-slate-950/60 p-3 rounded-lg border border-slate-800">
-            <div class="text-xs text-slate-400">Wins / Losses</div>
-            <div id="demoWL" class="text-sm font-semibold text-slate-200">0 / 0</div>
-          </div>
-          <div class="bg-slate-950/60 p-3 rounded-lg border border-slate-800">
-            <div class="text-xs text-slate-400">Pullouts Saved</div>
-            <div id="demoPullouts" class="text-lg font-bold text-amber-400">0</div>
-          </div>
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mb-3">
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Equity</div><div id="eqVal" class="text-lg font-bold">$100.00</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Settled PnL</div><div id="pnlVal" class="text-lg font-bold text-emerald-400">+$0.00</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Free / Locked</div><div id="flVal" class="text-sm font-semibold">$100 / $0</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Fees Tracked</div><div id="feeVal" class="text-sm font-semibold text-amber-300">$0.00</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Settled W / L</div><div id="wlVal" class="text-sm font-semibold">0 / 0</div></div>
         </div>
-        <div class="h-36"><canvas id="equityChart"></canvas></div>
+        <div class="h-32"><canvas id="equityChart"></canvas></div>
       </div>
 
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 class="text-sm font-bold uppercase tracking-wider text-indigo-400">Stake & Liquidity Rules</h2>
+        <h2 class="text-sm font-bold uppercase tracking-wider text-indigo-400">Strategy & Stake</h2>
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Amount Per Trade (USDT)</label>
-          <div class="flex gap-1 mb-1.5">
-            <button onclick="setStake(25)" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-xs">$25</button>
-            <button onclick="setStake(50)" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-xs">$50</button>
-            <button onclick="setStake(100)" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-xs">$100</button>
-            <button onclick="setStake(250)" class="px-2 py-0.5 bg-slate-800 hover:bg-slate-700 rounded text-xs">$250</button>
-          </div>
-          <input id="tradeSize" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm font-bold text-emerald-400" />
+          <label class="block text-xs text-slate-400 mb-1">Stake Per Bundle (USDC)</label>
+          <input id="stakeInput" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm font-bold text-emerald-400" />
         </div>
-        <div class="grid grid-cols-2 gap-2">
-          <div>
-            <label class="block text-xs text-slate-400">Min Net Profit %</label>
-            <input id="minProfit" type="number" step="0.01" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
-          </div>
-          <div>
-            <label class="block text-xs text-slate-400">Max Concurrent</label>
-            <input id="maxConcurrent" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
-          </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Min Net Profit %</label>
+          <input id="minProfitInput" type="number" step="0.1" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
         </div>
-        <div class="grid grid-cols-2 gap-2">
-          <div>
-            <label class="block text-xs text-slate-400">Min USDT 24h Vol</label>
-            <input id="minUsdtVol" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
-          </div>
-          <div>
-            <label class="block text-xs text-slate-400">Min Quote 24h Vol</label>
-            <input id="minHubVol" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
-          </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Demo Execution Mode</label>
+          <select id="modeSelect" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-xs">
+            <option value="taker_only">Instant Taker (Risk-Free after 0.05 fee)</option>
+            <option value="maker_sim">0% Fee Maker Bid Spreads</option>
+          </select>
         </div>
-        <button onclick="saveConfig()" class="w-full bg-indigo-600 hover:bg-indigo-500 py-2 rounded font-semibold text-xs">Apply Stake & Filters</button>
+        <button onclick="saveConfig()" class="w-full bg-indigo-600 hover:bg-indigo-500 py-2 rounded font-semibold text-xs">Apply Settings</button>
       </div>
     </div>
 
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-5">
-      <div class="lg:col-span-2 bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-base font-semibold mb-2">Live High-Volume Bybit Signals (Sorted Best First)</h2>
-        <div class="overflow-x-auto">
-          <table class="w-full text-xs text-left">
-            <thead class="text-slate-400 border-b border-slate-800">
-              <tr>
-                <th class="py-2">Coin (Hub)</th>
-                <th>24h Vol (USDT / Quote)</th>
-                <th>Route</th>
-                <th>Net Profit (After Fees)</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody id="oppTable" class="divide-y divide-slate-800"></tbody>
-          </table>
-        </div>
-      </div>
-
-      <div class="space-y-4">
-        <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <h2 class="text-base font-semibold mb-2">Active Concurrent Trades</h2>
-          <div id="activeTrades" class="space-y-1.5 text-xs text-slate-400">Waiting for signal...</div>
-        </div>
-        <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-          <h2 class="text-base font-semibold mb-2">Real-Time Engine & Pullout Log</h2>
-          <div id="logsBox" class="h-44 overflow-y-auto font-mono text-xs space-y-1 text-slate-400"></div>
-        </div>
-      </div>
-    </div>
-
+    <!-- Live 5m & 15m Markets Table -->
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-      <h2 class="text-base font-semibold mb-2">Freestyle Demo Execution Ledger</h2>
+      <h2 class="text-base font-semibold mb-2">Live 5-Min & 15-Min Polymarket Order Books (Updates Every 1.5s)</h2>
       <div class="overflow-x-auto">
         <table class="w-full text-xs text-left">
           <thead class="text-slate-400 border-b border-slate-800">
             <tr>
-              <th class="py-2">Time</th>
-              <th>Coin</th>
-              <th>Stake</th>
-              <th>Fill Prices</th>
-              <th>Fees</th>
-              <th>Status</th>
-              <th>Net PnL</th>
+              <th class="py-2">Market / Time Left</th>
+              <th>Up Ask / Dn Ask (Sum)</th>
+              <th>Taker Fee (Nov '26)</th>
+              <th>Taker Net (Risk-Free)</th>
+              <th>Maker Bid Edge (0% Fee)</th>
+              <th>Action</th>
             </tr>
           </thead>
-          <tbody id="historyTable" class="divide-y divide-slate-800"></tbody>
+          <tbody id="mktTable" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 class="text-sm font-semibold mb-2">Open Positions Waiting for 5m/15m Settlement</h2>
+        <div id="openPosBox" class="space-y-2 text-xs text-slate-400">No open bundles.</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 class="text-sm font-semibold mb-2">Live Engine Logs</h2>
+        <div id="logsBox" class="h-40 overflow-y-auto font-mono text-xs space-y-1 text-slate-400"></div>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+      <h2 class="text-sm font-semibold mb-2">Settled 5m / 15m Demo Ledger</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs text-left">
+          <thead class="text-slate-400 border-b border-slate-800">
+            <tr><th class="py-2">Entered</th><th>Market</th><th>Type</th><th>Cost</th><th>Status</th><th>Net PnL</th></tr>
+          </thead>
+          <tbody id="histTable" class="divide-y divide-slate-800"></tbody>
         </table>
       </div>
     </div>
   </div>
 
   <script>
-    let currentConfig = null;
-    let inputsInitialized = false;
-
-    const ctx = document.getElementById('equityChart').getContext('2d');
-    const eqChart = new Chart(ctx, {
+    let cfg = null, initDone = false;
+    const eqChart = new Chart(document.getElementById('equityChart').getContext('2d'), {
       type: 'line',
-      data: { labels: [], datasets: [{ label: 'Demo Equity ($)', data: [], borderColor: '#34d399', backgroundColor: 'rgba(52,211,153,0.1)', fill: true, tension: 0.3 }] },
-      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } }, scales: { x: { ticks: { color: '#64748b', maxTicksLimit: 8 } }, y: { ticks: { color: '#94a3b8' } } } }
+      data: { labels: [], datasets: [{ data: [], borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.1)', fill: true, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
     });
 
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
     ws.onmessage = (e) => {
       const d = JSON.parse(e.data);
-      currentConfig = d.config;
-
-      if (!inputsInitialized) {
-        document.getElementById('tradeSize').value = currentConfig.trade_amount_usdt;
-        document.getElementById('minProfit').value = currentConfig.min_net_profit_pct;
-        document.getElementById('maxConcurrent').value = currentConfig.max_concurrent_trades;
-        document.getElementById('minUsdtVol').value = currentConfig.min_bybit_usdt_vol;
-        document.getElementById('minHubVol').value = currentConfig.min_bybit_hub_vol;
-        inputsInitialized = true;
+      cfg = d.config;
+      if (!initDone) {
+        document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
+        document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
+        document.getElementById('modeSelect').value = cfg.demo_mode;
+        initDone = true;
       }
-
-      document.getElementById('pingBadge').textContent = `Ping: ${d.latency_ms} ms`;
-      document.getElementById('triBadge').textContent = `Routes: ${d.total_triangles}`;
-      document.getElementById('volBadge').textContent = `Low-Vol Blocked: ${d.low_vol_blocked_count}`;
-
+      document.getElementById('pingBadge').textContent = `Poly Ping: ${d.latency_ms} ms`;
       const btn = document.getElementById('demoBtn');
-      btn.textContent = currentConfig.freestyle_demo_active ? 'Stop Freestyle Demo' : 'Start Freestyle Demo';
-      btn.className = currentConfig.freestyle_demo_active
-        ? 'px-4 py-2 rounded-lg font-bold bg-rose-600 hover:bg-rose-500 transition text-sm'
-        : 'px-4 py-2 rounded-lg font-bold bg-emerald-600 hover:bg-emerald-500 transition text-sm';
+      btn.textContent = cfg.freestyle_demo_active ? 'Stop Freestyle Demo' : 'Start Freestyle Demo';
+      btn.className = cfg.freestyle_demo_active ? 'px-4 py-2 rounded-lg font-bold bg-rose-600 text-sm' : 'px-4 py-2 rounded-lg font-bold bg-emerald-600 text-sm';
 
       const demo = d.demo;
-      const equity = demo.starting_balance + demo.realized_pnl;
-      document.getElementById('demoEquity').textContent = `$${equity.toFixed(2)}`;
-      const pnlEl = document.getElementById('demoPnl');
-      pnlEl.textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
-      pnlEl.className = `text-lg font-bold ${demo.realized_pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}`;
-      document.getElementById('demoFreeLocked').textContent = `$${demo.free_usdt.toFixed(2)} / $${demo.locked_usdt.toFixed(2)}`;
-      document.getElementById('demoWL').textContent = `${demo.wins} / ${demo.losses}`;
-      document.getElementById('demoPullouts').textContent = demo.pullouts;
+      document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
+      document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
+      document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
+      document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
+      document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
 
-      eqChart.data.labels = demo.equity_curve.map(pt => pt.time);
-      eqChart.data.datasets[0].data = demo.equity_curve.map(pt => pt.equity);
+      eqChart.data.labels = demo.equity_curve.map(x => x.time);
+      eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
       eqChart.update('none');
 
-      document.getElementById('oppTable').innerHTML = d.opportunities.length ? d.opportunities.map(o => `
+      document.getElementById('mktTable').innerHTML = d.markets.length ? d.markets.map(m => `
         <tr>
-          <td class="py-2 font-bold">${o.coin} <span class="text-[10px] text-sky-400">(${o.hub})</span></td>
-          <td class="text-slate-300">$${(o.usdt_vol_24h/1e6).toFixed(2)}M / $${(o.hub_vol_24h/1e3).toFixed(1)}K</td>
-          <td class="font-mono text-[11px]">${o.route}</td>
-          <td class="font-bold ${o.net_profit_pct >= currentConfig.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">
-            ${o.net_profit_pct >= 0 ? '+' : ''}${o.net_profit_pct}% ($${o.net_profit_usdt})
+          <td class="py-2 font-bold">${m.asset} ${m.tf} <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(m.secs_left/60)}m ${m.secs_left%60}s left</span></td>
+          <td class="font-mono">$${m.up_ask} + $${m.dn_ask} = <b>$${m.raw_ask_sum}</b></td>
+          <td class="text-amber-300">$${m.taker_fees_usdc}</td>
+          <td class="font-bold ${m.taker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${m.taker_net_pct}% ($${m.taker_net_usdc})</td>
+          <td class="font-bold ${m.maker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-slate-300'}">${m.maker_net_pct}% ($${m.up_bid}+$${m.dn_bid})</td>
+          <td class="space-x-1">
+            <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Demo</button>
+            <a href="${m.url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Open</a>
           </td>
-          <td><button onclick="execCoin('${o.coin}','${o.hub}')" class="px-2 py-1 bg-sky-600 hover:bg-sky-500 rounded font-semibold">Demo Run</button></td>
         </tr>
-      `).join('') : '<tr><td colspan="5" class="py-4 text-center text-slate-500">Scanning all Bybit triangles...</td></tr>';
+      `).join('') : '<tr><td colspan="6" class="py-4 text-center text-slate-500">Loading 5m & 15m Polymarket windows...</td></tr>';
 
-      document.getElementById('activeTrades').innerHTML = d.active_trades.length ? d.active_trades.map(t => `
+      document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
         <div class="p-2 bg-slate-800 rounded flex justify-between">
-          <span><b>${t.coin}</b> ($${t.input_usdt})</span>
-          <span class="text-emerald-400">${t.status}</span>
+          <span><b>${p.asset} ${p.tf}</b> (${p.type})</span>
+          <span class="text-sky-400">Est +$${p.expected_pnl}</span>
         </div>
-      `).join('') : 'No active trades.';
+      `).join('') : 'No open bundles.';
 
       document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
-
-      document.getElementById('historyTable').innerHTML = d.history.map(h => `
+      document.getElementById('histTable').innerHTML = d.history.map(h => `
         <tr>
-          <td class="py-1.5">${h.started_at}</td>
-          <td class="font-bold">${h.coin}</td>
-          <td>$${h.input_usdt}</td>
-          <td class="font-mono text-[11px] text-slate-300">${h.legs_detail || h.route}</td>
-          <td class="text-slate-400">$${h.fees_usdt}</td>
+          <td class="py-1.5">${h.entered_at}</td>
+          <td class="font-bold">${h.asset} ${h.tf}</td>
+          <td>${h.type}</td>
+          <td>$${h.cost_usdc}</td>
           <td>${h.status}</td>
-          <td class="font-bold ${h.realized_usdt > 0 ? 'text-emerald-400' : (h.realized_usdt < 0 ? 'text-rose-400' : 'text-slate-400')}">
-            ${h.realized_usdt >= 0 ? '+' : ''}$${h.realized_usdt}
-          </td>
+          <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td>
         </tr>
       `).join('');
     };
 
-    function setStake(val) { document.getElementById('tradeSize').value = val; saveConfig(); }
-
-    async function saveConfig(toggleDemo = null) {
-      if (!currentConfig) return;
-      const payload = {
-        ...currentConfig,
-        freestyle_demo_active: toggleDemo !== null ? toggleDemo : currentConfig.freestyle_demo_active,
-        trade_amount_usdt: parseFloat(document.getElementById('tradeSize').value),
-        min_net_profit_pct: parseFloat(document.getElementById('minProfit').value),
-        max_concurrent_trades: parseInt(document.getElementById('maxConcurrent').value),
-        min_bybit_usdt_vol: parseFloat(document.getElementById('minUsdtVol').value),
-        min_bybit_hub_vol: parseFloat(document.getElementById('minHubVol').value),
-      };
-      await fetch('/api/config', { method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload) });
+    async function saveConfig(toggle = null) {
+      if (!cfg) return;
+      await fetch('/api/config', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          ...cfg,
+          freestyle_demo_active: toggle !== null ? toggle : cfg.freestyle_demo_active,
+          stake_per_trade_usdc: parseFloat(document.getElementById('stakeInput').value),
+          min_net_profit_pct: parseFloat(document.getElementById('minProfitInput').value),
+          demo_mode: document.getElementById('modeSelect').value,
+        })
+      });
     }
-
-    function toggleDemoFreestyle() { if (currentConfig) saveConfig(!currentConfig.freestyle_demo_active); }
-    async function resetDemo() {
-      const bal = parseFloat(document.getElementById('resetBalInput').value) || 100;
-      await fetch(`/api/demo/reset?starting_balance=${bal}`, { method: 'POST' });
-    }
-    async function execCoin(c, h) { await fetch(`/api/execute/${c}/${h}`, { method: 'POST' }); }
+    function toggleDemo() { if (cfg) saveConfig(!cfg.freestyle_demo_active); }
+    async function resetDemo() { await fetch(`/api/demo/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); }
+    async function testTrade(slug) { await fetch(`/api/test/${slug}`, { method: 'POST' }); }
   </script>
 </body>
 </html>
