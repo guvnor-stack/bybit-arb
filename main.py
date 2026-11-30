@@ -13,21 +13,19 @@ from pydantic import BaseModel
 load_dotenv()
 app = FastAPI(title="Bybit All-Market High-Volume Arbitrage & Live Demo")
 
-# ---------------- Configuration (Balanced Live Defaults) ---------------- #
 class BotConfig(BaseModel):
-    freestyle_demo_active: bool = True      # Stays ON 24/7 even after restart
+    freestyle_demo_active: bool = True
     live_trading_armed: bool = False
     demo_starting_balance: float = 100.0
     trade_amount_usdt: float = 25.0
     max_concurrent_trades: int = 3
-    min_net_profit_pct: float = 0.05        # Catches real 0.25%+ raw spreads after 0.20% fees
+    min_net_profit_pct: float = 0.05
 
-    # High-Volume Filters (Blocks dead coins, allows active USDC/BTC/ETH pairs)
     cmc_min_mcap: float = 50_000_000
     cmc_min_global_vol: float = 5_000_000
-    min_bybit_usdt_vol: float = 500_000     # >= $500K 24h on COIN/USDT
-    min_bybit_hub_vol: float = 25_000       # >= $25K 24h USD value on COIN/USDC, BTC, ETH
-    min_depth_multiplier: float = 2.0       # Order book depth >= 2x trade size
+    min_bybit_usdt_vol: float = 500_000
+    min_bybit_hub_vol: float = 25_000
+    min_depth_multiplier: float = 1.2
 
     execution_mode: str = "fast_limit"
     order_timeout_sec: float = 5.0
@@ -36,7 +34,6 @@ class BotConfig(BaseModel):
 
 config = BotConfig()
 
-# ---------------- Runtime State ---------------- #
 cmc_watchlist: Dict[str, dict] = {}
 latest_opportunities: List[dict] = []
 active_trades: Dict[str, dict] = {}
@@ -50,17 +47,13 @@ demo_state = {
     "locked_usdt": 0.0,
     "realized_pnl": 0.0,
     "total_fees_paid": 0.0,
-    "wins": 0,
-    "losses": 0,
-    "pullouts": 0,
+    "wins": 0, "losses": 0, "pullouts": 0,
     "started_at": time.strftime("%H:%M:%S"),
     "equity_curve": [{"time": time.strftime("%H:%M:%S"), "equity": config.demo_starting_balance}],
 }
 
-live_locked_usdt: float = 0.0
 active_coins: set = set()
 bybit_latency_ms: int = 0
-depth_blocked_count: int = 0
 bybit: Optional[ccxt.bybit] = None
 state_lock = asyncio.Lock()
 
@@ -72,12 +65,11 @@ def log_event(msg: str):
         activity_logs.pop()
     print(entry)
 
-# ---------------- Orderbook VWAP & Depth Check ---------------- #
 def simulate_book_buy(asks: List[List[float]], quote_amount: float) -> Optional[dict]:
     if not asks:
         return None
     best_ask = asks[0][0]
-    near_depth = sum(p * q for p, q in asks if p <= best_ask * 1.003)
+    near_depth = sum(p * q for p, q in asks if p <= best_ask * 1.005)
     if near_depth < quote_amount * config.min_depth_multiplier:
         return None
 
@@ -99,7 +91,7 @@ def simulate_book_sell(bids: List[List[float]], base_amount: float) -> Optional[
     if not bids:
         return None
     best_bid = bids[0][0]
-    near_depth = sum(p * q for p, q in bids if p >= best_bid * 0.997)
+    near_depth = sum(p * q for p, q in bids if p >= best_bid * 0.995)
     if near_depth < (base_amount * best_bid) * config.min_depth_multiplier:
         return None
 
@@ -116,7 +108,6 @@ def simulate_book_sell(bids: List[List[float]], base_amount: float) -> Optional[
         return None
     return {"quote_qty": quote_qty, "avg_price": quote_qty / base_amount, "top_price": best_bid}
 
-# ---------------- CoinMarketCap Screener ---------------- #
 async def fetch_cmc_watchlist():
     api_key = os.getenv("CMC_API_KEY", "").strip()
     if not api_key:
@@ -141,7 +132,6 @@ async def fetch_cmc_watchlist():
     except Exception as e:
         log_event(f"CMC error: {e}")
 
-# ---------------- Live Bybit L2 Triangle Verifier (USDC, BTC, ETH) ---------------- #
 async def verify_triangle_live(base_coin: str, hub: str, fees_cache: dict, vol_info: dict = None) -> Optional[dict]:
     s_usdt, s_hub, s_bridge = f"{base_coin}/USDT", f"{base_coin}/{hub}", f"{hub}/USDT"
     try:
@@ -164,7 +154,6 @@ async def verify_triangle_live(base_coin: str, hub: str, fees_cache: dict, vol_i
 
     best = None
 
-    # Route A: USDT -> COIN -> HUB -> USDT
     l1_a = simulate_book_buy(ob_usdt["asks"], amt)
     if l1_a:
         coin_net = l1_a["base_qty"] * (1 - f1)
@@ -192,7 +181,6 @@ async def verify_triangle_live(base_coin: str, hub: str, fees_cache: dict, vol_i
                     "hub_vol_24h": round((vol_info or {}).get("hub_vol_usd", 0), 0),
                 }
 
-    # Route B: USDT -> HUB -> COIN -> USDT
     l1_b = simulate_book_buy(ob_bridge["asks"], amt)
     if l1_b:
         hub_net = l1_b["base_qty"] * (1 - f3)
@@ -223,47 +211,43 @@ async def verify_triangle_live(base_coin: str, hub: str, fees_cache: dict, vol_i
                     }
     return best
 
-# ---------------- Realistic Live-Market Demo & Live Executor ---------------- #
-async def execute_leg(symbol: str, side: str, qty: float, limit_price: float, coin: str, hub: str, fees_cache: dict, is_demo: bool, is_leg1: bool) -> dict:
+async def execute_leg(symbol: str, side: str, qty: float, limit_price: float, coin: str, hub: str, fees_cache: dict, is_demo: bool, is_leg1: bool, allow_negative: bool = False) -> dict:
     qty = float(bybit.amount_to_precision(symbol, qty))
     limit_price = float(bybit.price_to_precision(symbol, limit_price))
 
-    if is_demo:
-        start = time.time()
-        while time.time() - start < (1.2 if is_leg1 else 0.6):
-            ob = await bybit.fetch_order_book(symbol, limit=10)
-            if is_leg1:
-                recheck = await verify_triangle_live(coin, hub, fees_cache)
-                if not recheck or recheck["net_profit_pct"] < config.min_net_profit_pct:
-                    return {"status": "pulled_out", "reason": "Live spread disappeared during Leg 1 — Pulled out"}
+    start = time.time()
+    while time.time() - start < (1.2 if is_leg1 else 0.6):
+        ob = await bybit.fetch_order_book(symbol, limit=10)
+        if is_leg1 and not allow_negative:
+            recheck = await verify_triangle_live(coin, hub, fees_cache)
+            if not recheck or recheck["net_profit_pct"] < config.min_net_profit_pct:
+                return {"status": "pulled_out", "reason": "Live spread disappeared during Leg 1 — Pulled out"}
 
-            default_fee = 0.0 if symbol == "USDC/USDT" else 0.001
-            fee_rate = float(fees_cache.get(symbol, {}).get("maker" if config.execution_mode == "fast_limit" else "taker", default_fee))
+        default_fee = 0.0 if symbol == "USDC/USDT" else 0.001
+        fee_rate = float(fees_cache.get(symbol, {}).get("maker" if config.execution_mode == "fast_limit" else "taker", default_fee))
 
-            if side == "buy" and ob["asks"] and ob["asks"][0][0] <= limit_price * 1.0003:
-                return {"status": "filled", "filled_qty": qty * (1 - fee_rate), "avg_price": ob["asks"][0][0]}
-            if side == "sell" and ob["bids"] and ob["bids"][0][0] >= limit_price * 0.9997:
-                return {"status": "filled", "filled_qty": qty, "avg_price": ob["bids"][0][0], "net_quote": (qty * ob["bids"][0][0]) * (1 - fee_rate)}
-            await asyncio.sleep(0.35)
+        if side == "buy" and ob["asks"] and ob["asks"][0][0] <= limit_price * 1.0005:
+            return {"status": "filled", "filled_qty": qty * (1 - fee_rate), "avg_price": ob["asks"][0][0]}
+        if side == "sell" and ob["bids"] and ob["bids"][0][0] >= limit_price * 0.9995:
+            return {"status": "filled", "filled_qty": qty, "avg_price": ob["bids"][0][0], "net_quote": (qty * ob["bids"][0][0]) * (1 - fee_rate)}
+        await asyncio.sleep(0.35)
 
-        if is_leg1:
-            return {"status": "pulled_out", "reason": "Price moved before Leg 1 fill — Pulled out"}
-        ob = await bybit.fetch_order_book(symbol, limit=15)
-        fee_rate = float(fees_cache.get(symbol, {}).get("taker", 0.0 if symbol == "USDC/USDT" else 0.001))
-        if side == "sell":
-            sweep = simulate_book_sell(ob["bids"], qty)
-            if not sweep:
-                return {"status": "pulled_out", "reason": "Live Bid depth dried up"}
-            return {"status": "filled", "filled_qty": qty, "avg_price": sweep["avg_price"], "net_quote": sweep["quote_qty"] * (1 - fee_rate)}
-        else:
-            sweep = simulate_book_buy(ob["asks"], qty * limit_price)
-            if not sweep:
-                return {"status": "pulled_out", "reason": "Live Ask depth dried up"}
-            return {"status": "filled", "filled_qty": sweep["base_qty"] * (1 - fee_rate), "avg_price": sweep["avg_price"]}
+    if is_leg1 and not allow_negative:
+        return {"status": "pulled_out", "reason": "Price moved before Leg 1 fill — Pulled out"}
+    ob = await bybit.fetch_order_book(symbol, limit=15)
+    fee_rate = float(fees_cache.get(symbol, {}).get("taker", 0.0 if symbol == "USDC/USDT" else 0.001))
+    if side == "sell":
+        sweep = simulate_book_sell(ob["bids"], qty)
+        if not sweep:
+            return {"status": "pulled_out", "reason": "Live Bid depth dried up"}
+        return {"status": "filled", "filled_qty": qty, "avg_price": sweep["avg_price"], "net_quote": sweep["quote_qty"] * (1 - fee_rate)}
+    else:
+        sweep = simulate_book_buy(ob["asks"], qty * limit_price)
+        if not sweep:
+            return {"status": "pulled_out", "reason": "Live Ask depth dried up"}
+        return {"status": "filled", "filled_qty": sweep["base_qty"] * (1 - fee_rate), "avg_price": sweep["avg_price"]}
 
-    return {"status": "pulled_out", "reason": "Live mode disabled"}
-
-async def run_arbitrage_cycle(opp: dict, fees_cache: dict, is_demo: bool):
+async def run_arbitrage_cycle(opp: dict, fees_cache: dict, is_demo: bool, manual_test: bool = False):
     coin, hub, amt = opp["coin"], opp["hub"], opp["input_usdt"]
     tid = str(uuid.uuid4())[:8]
 
@@ -277,7 +261,7 @@ async def run_arbitrage_cycle(opp: dict, fees_cache: dict, is_demo: bool):
         active_coins.add(coin)
 
     rec = {
-        "id": tid, "coin": coin, "route": opp["route"], "mode": "DEMO (Live Mkt)",
+        "id": tid, "coin": coin, "route": opp["route"], "mode": "MANUAL TEST" if manual_test else "DEMO (Live Mkt)",
         "status": "VERIFYING", "input_usdt": amt, "legs_detail": "",
         "fees_usdt": round(amt * (opp["fees_pct"] / 100), 4), "realized_usdt": 0.0, "started_at": time.strftime("%H:%M:%S"),
     }
@@ -285,14 +269,16 @@ async def run_arbitrage_cycle(opp: dict, fees_cache: dict, is_demo: bool):
 
     try:
         fresh = await verify_triangle_live(coin, hub, fees_cache)
-        if not fresh or fresh["net_profit_pct"] < config.min_net_profit_pct:
+        if not manual_test and (not fresh or fresh["net_profit_pct"] < config.min_net_profit_pct):
             rec["status"] = "PULLED OUT (Spread Gone)"
             demo_state["pullouts"] += 1
             return
 
-        legs = fresh["legs"]
+        legs = (fresh or opp)["legs"]
+        direction = (fresh or opp)["direction"]
+
         rec["status"] = f"LEG 1 ({legs[0]['symbol']})"
-        r1 = await execute_leg(legs[0]["symbol"], legs[0]["side"], amt / legs[0]["price"], legs[0]["price"], coin, hub, fees_cache, is_demo, is_leg1=True)
+        r1 = await execute_leg(legs[0]["symbol"], legs[0]["side"], amt / legs[0]["price"], legs[0]["price"], coin, hub, fees_cache, is_demo, is_leg1=True, allow_negative=manual_test)
         if r1["status"] == "pulled_out":
             rec["status"] = "PULLED OUT (Leg 1)"
             demo_state["pullouts"] += 1
@@ -300,16 +286,16 @@ async def run_arbitrage_cycle(opp: dict, fees_cache: dict, is_demo: bool):
             return
 
         rec["status"] = f"LEG 2 ({legs[1]['symbol']})"
-        l2_qty = r1["filled_qty"] if fresh["direction"] == "A" else (r1["filled_qty"] / legs[1]["price"])
-        r2 = await execute_leg(legs[1]["symbol"], legs[1]["side"], l2_qty, legs[1]["price"], coin, hub, fees_cache, is_demo, is_leg1=False)
+        l2_qty = r1["filled_qty"] if direction == "A" else (r1["filled_qty"] / legs[1]["price"])
+        r2 = await execute_leg(legs[1]["symbol"], legs[1]["side"], l2_qty, legs[1]["price"], coin, hub, fees_cache, is_demo, is_leg1=False, allow_negative=manual_test)
         if r2["status"] == "pulled_out":
             rec["status"] = "BAILOUT TO USDT"
             demo_state["pullouts"] += 1
             return
 
         rec["status"] = f"LEG 3 ({legs[2]['symbol']})"
-        l3_qty = r2["net_quote"] if fresh["direction"] == "A" else r2["filled_qty"]
-        r3 = await execute_leg(legs[2]["symbol"], legs[2]["side"], l3_qty, legs[2]["price"], coin, hub, fees_cache, is_demo, is_leg1=False)
+        l3_qty = r2["net_quote"] if direction == "A" else r2["filled_qty"]
+        r3 = await execute_leg(legs[2]["symbol"], legs[2]["side"], l3_qty, legs[2]["price"], coin, hub, fees_cache, is_demo, is_leg1=False, allow_negative=manual_test)
         if r3["status"] == "pulled_out":
             rec["status"] = "BAILOUT LEG 3"
             demo_state["pullouts"] += 1
@@ -343,15 +329,13 @@ async def run_arbitrage_cycle(opp: dict, fees_cache: dict, is_demo: bool):
         if len(trade_history) > 100:
             trade_history.pop()
 
-# ---------------- Main Scanner Loop ---------------- #
 async def scanner_loop():
-    global bybit, latest_opportunities, depth_blocked_count
+    global bybit, latest_opportunities
     bybit = ccxt.bybit({"enableRateLimit": True, "options": {"defaultType": "spot", "adjustForTimeDifference": True}})
 
     while True:
         try:
             await bybit.load_markets()
-            log_event("Connected to Bybit Spot (Scanning USDC + BTC + ETH triangles).")
             break
         except Exception as e:
             log_event(f"Bybit startup error: {e}")
@@ -364,7 +348,7 @@ async def scanner_loop():
         hub_bases = {m["base"] for m in bybit.markets.values() if m["spot"] and m["quote"] == hub and m["active"]}
         for c in sorted(usdt_bases.intersection(hub_bases) - set(hubs) - {"USDT"}):
             triangles.append((c, hub))
-    log_event(f"Loaded {len(triangles)} total Bybit triangle routes (USDC + BTC + ETH).")
+    log_event(f"Connected! Scanning {len(triangles)} Bybit triangles (USDC + BTC + ETH).")
 
     fees_cache = {}
     last_cmc = 0
@@ -374,7 +358,6 @@ async def scanner_loop():
                 await fetch_cmc_watchlist()
                 last_cmc = time.time()
 
-            # Single bulk call for ALL Bybit Spot tickers!
             tickers = await bybit.fetch_tickers()
             shortlist = []
             low_vol_blocked = 0
@@ -399,18 +382,15 @@ async def scanner_loop():
                 est_fee = 0.20 if hub == "USDC" else 0.30
                 est_net = max(raw_a, raw_b) - est_fee
 
-                if max(raw_a, raw_b) > 0.05:
-                    shortlist.append({"coin": coin, "hub": hub, "est_net": est_net, "usdt_vol": u_vol, "hub_vol_usd": h_vol_usd})
+                shortlist.append({"coin": coin, "hub": hub, "est_net": est_net, "usdt_vol": u_vol, "hub_vol_usd": h_vol_usd})
 
-            # SORT BY BIGGEST ESTIMATED PROFIT FIRST!
             shortlist.sort(key=lambda x: x["est_net"], reverse=True)
 
             results = await asyncio.gather(
-                *[verify_triangle_live(item["coin"], item["hub"], fees_cache, item) for item in shortlist[:15]],
+                *[verify_triangle_live(item["coin"], item["hub"], fees_cache, item) for item in shortlist[:10]],
                 return_exceptions=True
             )
             verified = [r for r in results if isinstance(r, dict)]
-            depth_blocked_count = max(0, len(shortlist[:15]) - len(verified))
             verified.sort(key=lambda x: x["net_profit_pct"], reverse=True)
             latest_opportunities = verified
 
@@ -418,7 +398,7 @@ async def scanner_loop():
                 for opp in verified:
                     if opp["net_profit_pct"] >= config.min_net_profit_pct:
                         if opp["coin"] not in active_coins and len(active_trades) < config.max_concurrent_trades:
-                            asyncio.create_task(run_arbitrage_cycle(opp, fees_cache, is_demo=True))
+                            asyncio.create_task(run_arbitrage_cycle(opp, fees_cache, is_demo=True, manual_test=False))
 
             payload = {
                 "config": config.model_dump(),
@@ -426,7 +406,6 @@ async def scanner_loop():
                 "latency_ms": bybit_latency_ms,
                 "total_triangles": len(triangles),
                 "low_vol_blocked_count": low_vol_blocked,
-                "depth_blocked_count": depth_blocked_count,
                 "opportunities": latest_opportunities,
                 "active_trades": list(active_trades.values()),
                 "history": trade_history[:30],
@@ -484,7 +463,7 @@ async def manual_execute(coin: str, hub: str):
     opp = next((o for o in latest_opportunities if o["coin"] == coin.upper() and o["hub"] == hub.upper()), None)
     if not opp:
         return {"status": "error"}
-    asyncio.create_task(run_arbitrage_cycle(opp, {}, is_demo=True))
+    asyncio.create_task(run_arbitrage_cycle(opp, {}, is_demo=True, manual_test=True))
     return {"status": "started"}
 
 @app.websocket("/ws")
