@@ -13,7 +13,7 @@
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
       <div>
         <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Shadow Live</h1>
-        <p class="text-xs text-slate-400">25ms Real-Book Dress Rehearsal • Lower-First + Panic Exit</p>
+        <p class="text-xs text-slate-400">25ms Real-Book Dress Rehearsal • Both-At-Once + Panic Exit</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <a href="/kalshi" class="px-3 py-2 rounded-lg font-bold bg-emerald-600 hover:bg-emerald-500 text-xs">Open Kalshi × Poly Arb →</a>
@@ -119,69 +119,81 @@
   </div>
 
   <script>
-    let cfg = null, initDone = false, envLiveUnlocked = false;
+    let cfg = null, initDone = false, envLiveUnlocked = false, lastWsPush = 0;
     const eqChart = new Chart(document.getElementById('equityChart').getContext('2d'), {
       type: 'line',
       data: { labels: [], datasets: [{ data: [], borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.1)', fill: true, tension: 0.3 }] },
       options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
     });
 
-    function connectWS() {
-      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-      ws.onmessage = (e) => {
-        const d = JSON.parse(e.data);
-        cfg = d.config;
-        envLiveUnlocked = d.env_live_unlocked;
-        if (!initDone) {
-          document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
-          document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
-          document.getElementById('modeSelect').value = cfg.demo_mode;
-          initDone = true;
-        }
-        document.getElementById('pingBadge').textContent = `WS Age: ${d.latency_ms} ms`;
-        document.getElementById('liveBadge').textContent = `Wallet: ${d.live_status}`;
-        const btn = document.getElementById('demoBtn');
-        btn.textContent = cfg.freestyle_demo_active ? 'Shadow Auto: ON' : 'Shadow Auto: OFF';
-        btn.className = cfg.freestyle_demo_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
-        const lBtn = document.getElementById('liveBtn');
-        lBtn.textContent = cfg.live_trading_active ? 'Live Auto: ON' : 'Live Auto: OFF';
-        lBtn.className = cfg.live_trading_active ? 'px-3 py-2 rounded-lg font-bold bg-rose-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
+    function renderData(d) {
+      cfg = d.config;
+      envLiveUnlocked = d.env_live_unlocked;
+      if (!initDone) {
+        document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
+        document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
+        document.getElementById('modeSelect').value = cfg.demo_mode;
+        initDone = true;
+      }
+      document.getElementById('pingBadge').textContent = `WS Age: ${d.latency_ms} ms`;
+      document.getElementById('liveBadge').textContent = `Wallet: ${d.live_status}`;
+      const btn = document.getElementById('demoBtn');
+      btn.textContent = cfg.freestyle_demo_active ? 'Shadow Auto: ON' : 'Shadow Auto: OFF';
+      btn.className = cfg.freestyle_demo_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
+      const lBtn = document.getElementById('liveBtn');
+      lBtn.textContent = cfg.live_trading_active ? 'Live Auto: ON' : 'Live Auto: OFF';
+      lBtn.className = cfg.live_trading_active ? 'px-3 py-2 rounded-lg font-bold bg-rose-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
 
-        const demo = d.demo;
-        document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
-        document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
-        document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
-        document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
-        document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
-        eqChart.data.labels = demo.equity_curve.map(x => x.time);
-        eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
-        eqChart.update('none');
+      const demo = d.demo;
+      document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
+      document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
+      document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
+      document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
+      document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
+      eqChart.data.labels = demo.equity_curve.map(x => x.time);
+      eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
+      eqChart.update('none');
 
-        document.getElementById('mktTable').innerHTML = d.markets.length ? d.markets.map(m => `
-          <tr>
-            <td class="py-2 font-bold">${m.asset} ${m.tf} <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(m.secs_left/60)}m ${m.secs_left%60}s left</span></td>
-            <td class="font-mono">$${m.up_ask} + $${m.dn_ask} = <b>$${m.raw_ask_sum}</b></td>
-            <td class="text-amber-300">$${m.taker_fees_usdc}</td>
-            <td class="font-bold ${m.taker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${m.taker_net_pct}% ($${m.taker_net_usdc})</td>
-            <td class="space-x-1">
-              <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Shadow Test</button>
-              <a href="${m.url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Open</a>
-            </td>
-          </tr>
-        `).join('') : '<tr><td colspan="5" class="py-4 text-center text-slate-500">Loading 5m & 15m markets...</td></tr>';
+      document.getElementById('mktTable').innerHTML = d.markets.length ? d.markets.map(m => `
+        <tr>
+          <td class="py-2 font-bold">${m.asset} ${m.tf} <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(m.secs_left/60)}m ${m.secs_left%60}s left</span></td>
+          <td class="font-mono">$${m.up_ask} + $${m.dn_ask} = <b>$${m.raw_ask_sum}</b></td>
+          <td class="text-amber-300">$${m.taker_fees_usdc}</td>
+          <td class="font-bold ${m.taker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${m.taker_net_pct}% ($${m.taker_net_usdc})</td>
+          <td class="space-x-1">
+            <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Shadow Test</button>
+            <a href="${m.url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Open</a>
+          </td>
+        </tr>
+      `).join('') : '<tr><td colspan="5" class="py-4 text-center text-slate-500">Scanning 5m & 15m Polymarket markets...</td></tr>';
 
-        document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
-          <div class="p-2 bg-slate-800 rounded flex justify-between"><span><b>${p.asset} ${p.tf}</b> (${p.type})</span><span class="text-sky-400">Est +$${p.expected_pnl}</span></div>
-        `).join('') : 'No open bundles.';
-        document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
-        document.getElementById('histTable').innerHTML = d.history.map(h => `
-          <tr><td class="py-1.5">${h.entered_at}</td><td class="font-bold">${h.asset} ${h.tf}</td><td>${h.type}</td><td>$${h.cost_usdc}</td><td>${h.status}</td>
-          <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td></tr>
-        `).join('');
-      };
-      ws.onclose = () => setTimeout(connectWS, 2000);
+      document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
+        <div class="p-2 bg-slate-800 rounded flex justify-between"><span><b>${p.asset} ${p.tf}</b> (${p.type})</span><span class="text-sky-400">Est +$${p.expected_pnl}</span></div>
+      `).join('') : 'No open bundles.';
+      document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
+      document.getElementById('histTable').innerHTML = d.history.map(h => `
+        <tr><td class="py-1.5">${h.entered_at}</td><td class="font-bold">${h.asset} ${h.tf}</td><td>${h.type}</td><td>$${h.cost_usdc}</td><td>${h.status}</td>
+        <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td></tr>
+      `).join('');
     }
+
+    async function fetchState() {
+      try {
+        const r = await fetch('/api/state');
+        if (r.ok) renderData(await r.json());
+      } catch (e) {}
+    }
+
+    function connectWS() {
+      try {
+        const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+        ws.onmessage = (e) => { lastWsPush = Date.now(); renderData(JSON.parse(e.data)); };
+        ws.onclose = () => setTimeout(connectWS, 2500);
+      } catch (e) {}
+    }
+    fetchState();
     connectWS();
+    setInterval(() => { if (Date.now() - lastWsPush > 2500) fetchState(); }, 1500);
 
     async function saveConfig(tDemo = null, tLive = null) {
       if (!cfg) return;
@@ -196,6 +208,7 @@
           demo_mode: document.getElementById('modeSelect').value,
         })
       });
+      fetchState();
     }
     function toggleDemo() { if (cfg) saveConfig(!cfg.freestyle_demo_active, null); }
     function toggleLive() {
@@ -203,8 +216,8 @@
       if (!cfg.live_trading_active && !envLiveUnlocked) { alert('Safety lock ON. Set POLYMARKET_LIVE=true in Render Environment first.'); return; }
       saveConfig(null, !cfg.live_trading_active);
     }
-    async function resetDemo() { await fetch(`/api/demo/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); }
-    async function testTrade(slug) { await fetch(`/api/test/${slug}`, { method: 'POST' }); }
+    async function resetDemo() { await fetch(`/api/demo/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); fetchState(); }
+    async function testTrade(slug) { await fetch(`/api/test/${slug}`, { method: 'POST' }); fetchState(); }
     function downloadRealPnl() {
       const w = document.getElementById('polyWalletInput').value.trim();
       const k = document.getElementById('polyKindSelect').value;
