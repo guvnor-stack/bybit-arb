@@ -41,7 +41,7 @@ MAX_LIVE_STAKE_USDC = float(os.environ.get("MAX_LIVE_STAKE_USDC", "5.0"))
 class PolyConfig(BaseModel):
     freestyle_demo_active: bool = True
     live_trading_active: bool = False  # Requires BOTH POLYMARKET_LIVE=true AND this toggle ON
-    demo_mode: str = "taker_only"      # "taker_only" or "maker_sim" (live trading ONLY runs taker_only)
+    demo_mode: str = "shadow_live"     # "shadow_live" (realistic dress rehearsal), "taker_only", or "maker_sim"
     stake_per_trade_usdc: float = 10.0
     min_net_profit_pct: float = 0.50
     max_concurrent_trades: int = 8
@@ -71,13 +71,15 @@ activity_logs: List[str] = []
 ws_clients: List[WebSocket] = []
 last_ws_msg_ts: float = 0.0
 active_slugs: set = set()
-live_active_slugs: Dict[str, float] = {}     # slug -> end_ts
-live_cooldown_until: Dict[str, float] = {}   # slug -> timestamp
+shadow_cooldown_until: Dict[str, float] = {}
+live_active_slugs: Dict[str, float] = {}
+live_cooldown_until: Dict[str, float] = {}
 state_lock = asyncio.Lock()
 live_lock = asyncio.Lock()
 
 live_client = None
 live_wallet_status = "NOT CONNECTED (DEMO ONLY)"
+shadow_http_client: Optional[httpx.AsyncClient] = None
 
 
 def log_event(msg: str):
@@ -96,7 +98,12 @@ def calc_taker_fee(shares: float, price: float, rate: float, exponent: float) ->
 
 
 def simulate_clob_buy(
-    asks_dict: Dict[str, float], shares_needed: float, fee_rate: float, exponent: float, is_maker: bool
+    asks_dict: Dict[str, float],
+    shares_needed: float,
+    fee_rate: float,
+    exponent: float,
+    is_maker: bool,
+    max_price: Optional[float] = None,
 ) -> Optional[dict]:
     if not asks_dict or shares_needed <= 0:
         return None
@@ -107,6 +114,8 @@ def simulate_clob_buy(
     raw_cost = 0.0
     fee_cost = 0.0
     for p, sz in sorted_asks:
+        if max_price is not None and p > max_price + 1e-6:
+            break
         take = min(rem, sz)
         raw_cost += take * p
         if not is_maker:
@@ -122,6 +131,35 @@ def simulate_clob_buy(
         "raw_cost": raw_cost,
         "fee_cost": fee_cost,
         "total_cost": raw_cost + fee_cost,
+    }
+
+
+def simulate_clob_sell(
+    bids_list: List[dict], shares_to_sell: float, fee_rate: float, exponent: float
+) -> dict:
+    """Simulates emergency panic selling into live CLOB bids (highest bid first)."""
+    sorted_bids = sorted(
+        ((float(x["price"]), float(x["size"])) for x in (bids_list or []) if float(x["size"]) > 0),
+        key=lambda x: x[0],
+        reverse=True,
+    )
+    rem = shares_to_sell
+    gross_proceeds = 0.0
+    fee_cost = 0.0
+    for p, sz in sorted_bids:
+        take = min(rem, sz)
+        gross_proceeds += take * p
+        fee_cost += calc_taker_fee(take, p, fee_rate, exponent)
+        rem -= take
+        if rem <= 1e-6:
+            break
+    if rem > 1e-4:
+        gross_proceeds += rem * 0.01
+    return {
+        "gross_proceeds": gross_proceeds,
+        "fee_cost": fee_cost,
+        "net_proceeds": max(0.0, gross_proceeds - fee_cost),
+        "avg_exit_price": gross_proceeds / max(shares_to_sell, 0.01),
     }
 
 
@@ -162,7 +200,6 @@ def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> O
     if len(token_ids) != 2 or len(outcomes) < 2:
         return None
 
-    # Match Up and Down by actual name instead of blindly assuming index 0/1
     up_idx, dn_idx = 0, 1
     for idx, name in enumerate(outcomes):
         low = str(name).strip().lower()
@@ -175,6 +212,7 @@ def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> O
     fees_enabled = m.get("feesEnabled", True)
     rate = float(fs.get("rate", 0.05 if fees_enabled else 0.0))
     exp = float(fs.get("exponent", 1))
+    min_order_sz = float(m.get("orderMinSize") or 5.0)
     end_dt = m.get("endDate")
     if not end_dt:
         return None
@@ -189,6 +227,7 @@ def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> O
         "down_token": str(token_ids[dn_idx]),
         "fee_rate": rate,
         "fee_exp": exp,
+        "min_order_size": min_order_sz,
         "secs_left": secs_left,
         "end_ts": time.time() + secs_left,
         "url": f"https://polymarket.com/event/{slug}",
@@ -375,7 +414,6 @@ async def check_settlements(client: httpx.AsyncClient):
                 pnl = payout - actual_cost
                 refund = pos["cost_usdc"] - actual_cost
 
-                # Bug fix: remove settled position inside state_lock so new trades aren't overwritten!
                 async with state_lock:
                     if pos in demo_state["open_positions"]:
                         demo_state["open_positions"].remove(pos)
@@ -402,7 +440,146 @@ async def check_settlements(client: httpx.AsyncClient):
             pass
 
 
+async def enter_shadow_live_bundle(mkt: dict):
+    """
+    Real-money dress rehearsal WITHOUT spending real funds:
+    1. Checks real Polymarket minimums ($1/leg & min_order_size).
+    2. Simulates 25ms travel time, then re-checks LIVE REST book for the LOWER leg first.
+    3. If lower leg vanished -> SAFE MISS ($0 spent).
+    4. If lower leg filled -> waits 25ms, re-checks LIVE REST book for the HIGHER leg.
+    5. If higher leg vanished -> SHADOW PANIC EXIT into live bids (records real slippage + fees!).
+    """
+    global shadow_http_client
+    slug = mkt["slug"]
+    now_ts = time.time()
+
+    async with state_lock:
+        if slug in active_slugs or len(demo_state["open_positions"]) >= config.max_concurrent_trades:
+            return
+        if now_ts < shadow_cooldown_until.get(slug, 0):
+            return
+
+        target_shares = round(config.stake_per_trade_usdc / max(mkt["raw_ask_sum"], 0.01), 2)
+        up_usdc = round(target_shares * mkt["up_ask"], 2)
+        dn_usdc = round(target_shares * mkt["dn_ask"], 2)
+
+        if target_shares < mkt.get("min_order_size", 5.0) or up_usdc < 1.0 or dn_usdc < 1.0:
+            shadow_cooldown_until[slug] = now_ts + 5
+            log_event(f"[SHADOW SKIP] {mkt['asset']} {mkt['tf']} below Polymarket min ($1/leg & {mkt.get('min_order_size', 5)} shares).")
+            return
+        if demo_state["free_usdc"] < config.stake_per_trade_usdc:
+            return
+
+        active_slugs.add(slug)
+
+    up_leg = {"label": "UP", "token": mkt["up_token"], "usdc": up_usdc, "price": mkt["up_ask"]}
+    dn_leg = {"label": "DOWN", "token": mkt["down_token"], "usdc": dn_usdc, "price": mkt["dn_ask"]}
+    lower_leg, higher_leg = (up_leg, dn_leg) if up_usdc <= dn_usdc else (dn_leg, up_leg)
+
+    if shadow_http_client is None:
+        shadow_http_client = httpx.AsyncClient(timeout=5.0)
+
+    try:
+        # STEP 1: Simulate 25ms travel time, then check live Polymarket book for LOWER leg
+        await asyncio.sleep(0.025)
+        r_low = await shadow_http_client.get(f"{CLOB_URL}/book", params={"token_id": lower_leg["token"]})
+        low_asks = {str(x["price"]): float(x["size"]) for x in (r_low.json().get("asks") or [])}
+        low_fill = simulate_clob_buy(
+            low_asks, target_shares, mkt["fee_rate"], mkt["fee_exp"], is_maker=False, max_price=lower_leg["price"]
+        )
+
+        if not low_fill:
+            async with state_lock:
+                active_slugs.discard(slug)
+                shadow_cooldown_until[slug] = time.time() + 6
+                trade_history.insert(0, {
+                    "id": str(uuid.uuid4())[:6], "entered_at": time.strftime("%H:%M:%S"),
+                    "asset": mkt["asset"], "tf": mkt["tf"], "type": f"SHADOW ({lower_leg['label']} 1st)",
+                    "shares": target_shares, "up_price": mkt["up_ask"], "dn_price": mkt["dn_ask"],
+                    "fees_usdc": 0.0, "cost_usdc": 0.0, "status": "SHADOW SAFE MISS (0% PnL)", "pnl": 0.0,
+                })
+            log_event(f"[SHADOW MISS] {mkt['asset']} {mkt['tf']} lower leg ({lower_leg['label']}) vanished in 25ms ($0 spent).")
+            return
+
+        # STEP 2: Lower leg filled -> simulate 25ms travel time, then check live book for HIGHER leg
+        await asyncio.sleep(0.025)
+        r_high = await shadow_http_client.get(f"{CLOB_URL}/book", params={"token_id": higher_leg["token"]})
+        high_asks = {str(x["price"]): float(x["size"]) for x in (r_high.json().get("asks") or [])}
+        high_fill = simulate_clob_buy(
+            high_asks, target_shares, mkt["fee_rate"], mkt["fee_exp"], is_maker=False, max_price=higher_leg["price"]
+        )
+
+        if high_fill:
+            total_cost = round(low_fill["total_cost"] + high_fill["total_cost"], 4)
+            total_fees = round(low_fill["fee_cost"] + high_fill["fee_cost"], 4)
+            async with state_lock:
+                if demo_state["free_usdc"] < total_cost:
+                    active_slugs.discard(slug)
+                    return
+                demo_state["free_usdc"] -= total_cost
+                demo_state["locked_usdc"] += total_cost
+                demo_state["total_fees_paid"] = round(demo_state["total_fees_paid"] + total_fees, 4)
+                pos = {
+                    "id": str(uuid.uuid4())[:6], "slug": slug, "asset": mkt["asset"], "tf": mkt["tf"],
+                    "type": f"SHADOW LIVE ({lower_leg['label']} 1st)",
+                    "shares": target_shares,
+                    "up_price": round(low_fill["avg_price"] if lower_leg["label"] == "UP" else high_fill["avg_price"], 4),
+                    "dn_price": round(high_fill["avg_price"] if higher_leg["label"] == "DOWN" else low_fill["avg_price"], 4),
+                    "up_cost": round(low_fill["total_cost"] if lower_leg["label"] == "UP" else high_fill["total_cost"], 4),
+                    "dn_cost": round(high_fill["total_cost"] if higher_leg["label"] == "DOWN" else low_fill["total_cost"], 4),
+                    "cost_usdc": total_cost, "fees_usdc": total_fees,
+                    "up_filled": True, "dn_filled": True,
+                    "expected_pnl": round(target_shares - total_cost, 4),
+                    "settle_at": mkt["end_ts"], "entered_at": time.strftime("%H:%M:%S"),
+                }
+                demo_state["open_positions"].append(pos)
+            log_event(f"[SHADOW FILLED BOTH] {mkt['asset']} {mkt['tf']} | Cost: ${total_cost:.2f} -> Est +${pos['expected_pnl']:.2f}")
+        else:
+            # STEP 3: Higher leg vanished -> SHADOW PANIC EXIT into live bids!
+            await asyncio.sleep(0.025)
+            r_exit = await shadow_http_client.get(f"{CLOB_URL}/book", params={"token_id": lower_leg["token"]})
+            sell_sim = simulate_clob_sell(r_exit.json().get("bids") or [], target_shares, mkt["fee_rate"], mkt["fee_exp"])
+            buy_cost = low_fill["total_cost"]
+            panic_pnl = sell_sim["net_proceeds"] - buy_cost
+            total_fees = low_fill["fee_cost"] + sell_sim["fee_cost"]
+
+            async with state_lock:
+                active_slugs.discard(slug)
+                shadow_cooldown_until[slug] = time.time() + 10
+                demo_state["free_usdc"] = max(0.0, demo_state["free_usdc"] + panic_pnl)
+                demo_state["realized_pnl"] = round(demo_state["realized_pnl"] + panic_pnl, 4)
+                demo_state["total_fees_paid"] = round(demo_state["total_fees_paid"] + total_fees, 4)
+                if panic_pnl >= 0:
+                    demo_state["wins"] += 1
+                else:
+                    demo_state["losses"] += 1
+                demo_state["equity_curve"].append({
+                    "time": time.strftime("%H:%M:%S"),
+                    "equity": round(demo_state["starting_balance"] + demo_state["realized_pnl"], 2),
+                })
+                trade_history.insert(0, {
+                    "id": str(uuid.uuid4())[:6], "entered_at": time.strftime("%H:%M:%S"),
+                    "asset": mkt["asset"], "tf": mkt["tf"], "type": f"SHADOW ({lower_leg['label']} 1st)",
+                    "shares": target_shares, "up_price": mkt["up_ask"], "dn_price": mkt["dn_ask"],
+                    "fees_usdc": round(total_fees, 4), "cost_usdc": round(buy_cost, 4),
+                    "status": "SHADOW PANIC EXIT", "pnl": round(panic_pnl, 4),
+                })
+            log_event(
+                f"[SHADOW PANIC EXIT] Higher leg gone on {mkt['asset']} {mkt['tf']}! "
+                f"Sold {lower_leg['label']} @ ${sell_sim['avg_exit_price']:.3f} | PnL: {'+' if panic_pnl >= 0 else ''}${panic_pnl:.4f}"
+            )
+    except Exception as e:
+        async with state_lock:
+            active_slugs.discard(slug)
+            shadow_cooldown_until[slug] = time.time() + 5
+        log_event(f"[SHADOW ERROR] {mkt['asset']} {mkt['tf']}: {e}")
+
+
 async def enter_demo_bundle(mkt: dict):
+    if config.demo_mode == "shadow_live":
+        await enter_shadow_live_bundle(mkt)
+        return
+
     slug = mkt["slug"]
     async with state_lock:
         if slug in active_slugs or len(demo_state["open_positions"]) >= config.max_concurrent_trades:
@@ -414,7 +591,7 @@ async def enter_demo_bundle(mkt: dict):
             up_c = round(mkt["shares"] * up_p + (fees / 2), 4)
             dn_c = round(cost - up_c, 4)
             up_f, dn_f = True, True
-            cheap_first = "UP lower first" if up_p <= dn_p else "DN lower first"
+            cheap_first = "UP lower 1st" if up_p <= dn_p else "DN lower 1st"
             label = f"TAKER WS ({cheap_first})"
         else:
             up_p, dn_p = mkt["up_bid"], mkt["dn_bid"]
@@ -476,13 +653,7 @@ async def emergency_panic_exit(asset_id: str, side_label: str, shares: float, mk
 
 
 async def enter_live_bundle(mkt: dict):
-    """
-    Live real-money execution:
-    1. Always places the LOWER dollar-amount leg FIRST (FOK).
-    2. If the lower leg misses -> stop immediately ($0 spent).
-    3. If the lower leg fills -> places the HIGHER dollar-amount leg (FOK).
-    4. If the higher leg CANNOT be placed / misses -> immediately panic-sell the lower leg ASAP!
-    """
+    """Real-money execution: LOWER leg first (FOK), then HIGHER leg (FOK), with Panic Exit if higher fails."""
     if not (ENV_LIVE_UNLOCKED and config.live_trading_active and live_client is not None):
         return
 
@@ -490,7 +661,6 @@ async def enter_live_bundle(mkt: dict):
     slug = mkt["slug"]
 
     async with live_lock:
-        # Clean up expired live slugs
         for s in list(live_active_slugs.keys()):
             if now_ts > live_active_slugs[s] + 20:
                 live_active_slugs.pop(s, None)
@@ -506,32 +676,25 @@ async def enter_live_bundle(mkt: dict):
         up_usdc = round(target_shares * mkt["up_ask"], 2)
         dn_usdc = round(target_shares * mkt["dn_ask"], 2)
 
-        if up_usdc < 1.0 or dn_usdc < 1.0:
-            log_event(f"[LIVE SKIP] {mkt['asset']} {mkt['tf']} order leg under $1 minimum (${up_usdc}/${dn_usdc}).")
+        if target_shares < mkt.get("min_order_size", 5.0) or up_usdc < 1.0 or dn_usdc < 1.0:
+            log_event(f"[LIVE SKIP] {mkt['asset']} {mkt['tf']} under min order rules (${up_usdc}/${dn_usdc}, {target_shares} sh).")
             live_cooldown_until[slug] = now_ts + 5
             return
 
-        # Pick LOWER amount leg FIRST, HIGHER amount leg SECOND
         up_leg = {"label": "UP", "token": mkt["up_token"], "usdc": up_usdc, "price": mkt["up_ask"]}
         dn_leg = {"label": "DOWN", "token": mkt["down_token"], "usdc": dn_usdc, "price": mkt["dn_ask"]}
         lower_leg, higher_leg = (up_leg, dn_leg) if up_usdc <= dn_usdc else (dn_leg, up_leg)
-
         live_active_slugs[slug] = mkt["end_ts"]
 
     log_event(
         f"[LIVE STEP 1 - LOWER FIRST] {mkt['asset']} {mkt['tf']} | "
-        f"Buying {lower_leg['label']} (${lower_leg['usdc']:.2f} @ {lower_leg['price']}) first, "
-        f"then {higher_leg['label']} (${higher_leg['usdc']:.2f} @ {higher_leg['price']})"
+        f"Buying {lower_leg['label']} (${lower_leg['usdc']:.2f}) first, then {higher_leg['label']} (${higher_leg['usdc']:.2f})"
     )
 
-    # STEP 1: Place LOWER amount trade first (FOK)
     try:
         low_resp = await live_client.place_market_order(
-            asset_id=lower_leg["token"],
-            side="BUY",
-            amount=f"{lower_leg['usdc']:.2f}",
-            max_price=f"{lower_leg['price']:.2f}",
-            order_type="FOK",
+            asset_id=lower_leg["token"], side="BUY", amount=f"{lower_leg['usdc']:.2f}",
+            max_price=f"{lower_leg['price']:.2f}", order_type="FOK",
         )
     except Exception as e:
         low_resp = e
@@ -539,7 +702,7 @@ async def enter_live_bundle(mkt: dict):
     if not _resp_filled(low_resp):
         live_active_slugs.pop(slug, None)
         live_cooldown_until[slug] = time.time() + 5
-        log_event(f"[LIVE SAFE MISS] Lower leg ({lower_leg['label']}) did not fill — higher leg not sent ($0 spent).")
+        log_event(f"[LIVE SAFE MISS] Lower leg ({lower_leg['label']}) missed — higher leg not sent ($0 spent).")
         live_history.insert(0, {
             "entered_at": time.strftime("%H:%M:%S"), "asset": mkt["asset"], "tf": mkt["tf"],
             "slug": slug, "lower_usdc": lower_leg["usdc"], "higher_usdc": higher_leg["usdc"],
@@ -547,23 +710,18 @@ async def enter_live_bundle(mkt: dict):
         })
         return
 
-    # STEP 2: Lower leg filled -> Immediately place HIGHER amount trade (FOK)
     try:
         high_resp = await live_client.place_market_order(
-            asset_id=higher_leg["token"],
-            side="BUY",
-            amount=f"{higher_leg['usdc']:.2f}",
-            max_price=f"{higher_leg['price']:.2f}",
-            order_type="FOK",
+            asset_id=higher_leg["token"], side="BUY", amount=f"{higher_leg['usdc']:.2f}",
+            max_price=f"{higher_leg['price']:.2f}", order_type="FOK",
         )
     except Exception as e:
         high_resp = e
 
     if _resp_filled(high_resp):
         status = "LIVE_BOTH_FILLED"
-        log_event(f"[LIVE SUCCESS] Both Lower ({lower_leg['label']}) & Higher ({higher_leg['label']}) filled on {mkt['asset']} {mkt['tf']}!")
+        log_event(f"[LIVE SUCCESS] Both Lower & Higher filled on {mkt['asset']} {mkt['tf']}!")
     else:
-        # STEP 3: Higher leg could NOT be placed/filled -> REMOVE MONEY FROM LOWER MARKET ASAP!
         filled_shares = float(
             getattr(low_resp, "size_matched", None)
             or getattr(low_resp, "taking_amount", None)
@@ -574,12 +732,8 @@ async def enter_live_bundle(mkt: dict):
         live_cooldown_until[slug] = time.time() + 10
 
     live_history.insert(0, {
-        "entered_at": time.strftime("%H:%M:%S"),
-        "asset": mkt["asset"],
-        "tf": mkt["tf"],
-        "slug": slug,
-        "lower_usdc": lower_leg["usdc"],
-        "higher_usdc": higher_leg["usdc"],
+        "entered_at": time.strftime("%H:%M:%S"), "asset": mkt["asset"], "tf": mkt["tf"],
+        "slug": slug, "lower_usdc": lower_leg["usdc"], "higher_usdc": higher_leg["usdc"],
         "status": status,
     })
 
@@ -592,21 +746,20 @@ async def process_realtime_edge():
     for m in valid:
         if m["secs_left"] < 25:
             continue
-        edge = m["taker_net_pct"] if config.demo_mode == "taker_only" else m["maker_net_pct"]
+        edge = m["maker_net_pct"] if config.demo_mode == "maker_sim" else m["taker_net_pct"]
         if config.freestyle_demo_active and edge >= config.min_net_profit_pct:
-            await enter_demo_bundle(m)
-        # Live real-money trades ONLY fire when taker_net_pct meets threshold (never fake maker_sim)
+            asyncio.create_task(enter_demo_bundle(m))
         if (
             ENV_LIVE_UNLOCKED
             and config.live_trading_active
             and m["taker_net_pct"] >= config.min_net_profit_pct
         ):
-            await enter_live_bundle(m)
+            asyncio.create_task(enter_live_bundle(m))
 
 
 async def ws_stream_worker():
     global active_markets_meta, last_ws_msg_ts
-    log_event("Starting 5m & 15m WebSocket Speed Engine (BTC, ETH, SOL, XRP, DOGE, BNB, HYPE)...")
+    log_event("Starting 5m & 15m WebSocket Engine (Shadow Live Dress Rehearsal Ready)...")
     async with httpx.AsyncClient() as client:
         while True:
             try:
@@ -671,7 +824,7 @@ def build_payload() -> dict:
         "markets": mkts[:20],
         "history": trade_history[:50],
         "live_history": live_history[:20],
-        "logs": activity_logs[:30],
+        "logs": activity_logs[:35],
     }
 
 
@@ -699,15 +852,19 @@ async def ui_and_settlement_loop():
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    global shadow_http_client
+    shadow_http_client = httpx.AsyncClient(timeout=5.0)
     await init_live_client()
     t1 = asyncio.create_task(ws_stream_worker())
     t2 = asyncio.create_task(ui_and_settlement_loop())
     yield
     t1.cancel()
     t2.cancel()
+    if shadow_http_client:
+        await shadow_http_client.aclose()
 
 
-app = FastAPI(title="Polymarket 5m & 15m WebSocket Speed Engine", lifespan=lifespan)
+app = FastAPI(title="Polymarket 5m & 15m Shadow Live Bot", lifespan=lifespan)
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -762,7 +919,7 @@ async def export_demo_csv():
         "id", "entered_at", "asset", "tf", "type", "shares",
         "up_price", "dn_price", "fees_usdc", "cost_usdc", "status", "pnl", "slug"
     ]
-    return rows_to_csv_response(rows, "polymarket_5m_15m_demo_results.csv", priority)
+    return rows_to_csv_response(rows, "polymarket_5m_15m_shadow_results.csv", priority)
 
 
 @app.get("/api/export/polymarket.csv")
@@ -828,6 +985,7 @@ async def reset_demo(starting_balance: float = 100.0):
             "open_positions": [], "equity_curve": [{"time": time.strftime("%H:%M:%S"), "equity": starting_balance}],
         })
         active_slugs.clear()
+        shadow_cooldown_until.clear()
         trade_history.clear()
     log_event(f"Demo Wallet reset to ${starting_balance:.2f} USDC.")
     return {"status": "ok"}
@@ -838,7 +996,7 @@ async def manual_test(slug: str):
     m = next((x for x in latest_markets if x["slug"] == slug), None)
     if not m:
         return {"status": "error"}
-    await enter_demo_bundle(m)
+    asyncio.create_task(enter_demo_bundle(m))
     return {"status": "ok"}
 
 
