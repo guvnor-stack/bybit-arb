@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Polymarket 5m & 15m Taker Shadow Live</title>
+  <title>Polymarket 5m & 15m Shadow Live</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -12,11 +12,11 @@
 
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
       <div>
-        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Taker Shadow Live</h1>
+        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Shadow Live</h1>
         <p class="text-xs text-slate-400">25ms Real-Book Dress Rehearsal • Lower-First + Panic Exit</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <a href="/maker" class="px-3 py-2 rounded-lg font-bold bg-indigo-600 hover:bg-indigo-500 text-xs">Open 0% Maker Page →</a>
+        <a href="/kalshi" class="px-3 py-2 rounded-lg font-bold bg-emerald-600 hover:bg-emerald-500 text-xs">Open Kalshi × Poly Arb →</a>
         <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">WS Age: -- ms</span>
         <span id="liveBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-amber-300">Wallet: Checking...</span>
         <button onclick="toggleDemo()" id="demoBtn" class="px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs">Loading...</button>
@@ -27,7 +27,7 @@
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
       <div class="lg:col-span-3 bg-slate-900 border border-sky-500/30 rounded-xl p-4">
         <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
-          <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">Taker Shadow Live Wallet</h2>
+          <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">Polymarket Shadow Live Wallet</h2>
           <div class="flex items-center gap-2">
             <input id="resetBalInput" type="number" value="100" class="w-20 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
             <button onclick="resetDemo()" class="px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded text-xs font-semibold">Reset $</button>
@@ -44,7 +44,7 @@
       </div>
 
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">Taker Strategy</h2>
+        <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">Poly Strategy</h2>
         <div>
           <label class="block text-xs text-slate-400 mb-1">Stake Per Bundle (USDC)</label>
           <input id="stakeInput" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm font-bold text-emerald-400" />
@@ -65,7 +65,7 @@
     </div>
 
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-      <h2 class="text-base font-semibold mb-2">Live 5m & 15m Polymarket Taker Books</h2>
+      <h2 class="text-base font-semibold mb-2">Live 5m & 15m Polymarket Books</h2>
       <div class="overflow-x-auto">
         <table class="w-full text-xs text-left">
           <thead class="text-slate-400 border-b border-slate-800">
@@ -84,20 +84,20 @@
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Open Taker Positions</h2>
+        <h2 class="text-sm font-semibold mb-2">Open Positions</h2>
         <div id="openPosBox" class="space-y-2 text-xs text-slate-400">No open bundles.</div>
       </div>
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Taker Engine & Panic-Exit Logs</h2>
+        <h2 class="text-sm font-semibold mb-2">Engine & Panic-Exit Logs</h2>
         <div id="logsBox" class="h-40 overflow-y-auto font-mono text-xs space-y-1 text-slate-400"></div>
       </div>
     </div>
 
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h2 class="text-sm font-semibold">Taker Ledger & CSV P/L Extractor</h2>
+        <h2 class="text-sm font-semibold">Ledger & CSV P/L Extractor</h2>
         <div class="flex flex-wrap items-center gap-2">
-          <a href="/api/export/demo.csv" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-semibold">Download Taker CSV</a>
+          <a href="/api/export/demo.csv" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-semibold">Download Poly CSV</a>
           <input id="polyWalletInput" type="text" placeholder="0x... Polymarket Wallet" class="w-48 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs font-mono" />
           <select id="polyKindSelect" class="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs">
             <option value="positions">Positions + P/L</option>
