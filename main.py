@@ -2,40 +2,51 @@ import asyncio
 import csv
 import io
 import json
+import os
 import time
 import uuid
-from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
+from datetime import datetime
 from typing import Dict, List, Optional
-from zoneinfo import ZoneInfo
+
 import httpx
 import websockets
+from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Polymarket Multi-Window Speed Engine (5m / 15m / 1h / 4h / <24h)")
+load_dotenv()
+
+try:
+    from polymarket import AsyncSecureClient
+except ImportError:
+    AsyncSecureClient = None
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
 CLOB_URL = "https://clob.polymarket.com"
 WS_MARKET_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
 
+# Strictly 5m and 15m markets only
 FAST_ASSETS = ["btc", "eth", "sol", "xrp", "doge", "bnb", "hype"]
-HOURLY_ASSETS = [("btc", "bitcoin"), ("eth", "ethereum"), ("sol", "solana"), ("xrp", "xrp")]
 SHORT_TFS = [("5m", 300), ("15m", 900)]
-MID_TFS = [("4h", 14400)]
 
-try:
-    ET_TZ = ZoneInfo("America/New_York")
-except Exception:
-    ET_TZ = timezone(timedelta(hours=-5))
+# Safety environment controls (set inside Render -> Environment Variables, never hardcode!)
+POLY_PRIVATE_KEY = os.environ.get("POLYMARKET_PRIVATE_KEY", "").strip()
+POLY_WALLET_ADDRESS = os.environ.get("POLYMARKET_WALLET_ADDRESS", "").strip()
+ENV_LIVE_UNLOCKED = os.environ.get("POLYMARKET_LIVE", "false").strip().lower() == "true"
+MAX_LIVE_STAKE_USDC = float(os.environ.get("MAX_LIVE_STAKE_USDC", "5.0"))
+
 
 class PolyConfig(BaseModel):
     freestyle_demo_active: bool = True
-    demo_mode: str = "taker_only"
-    stake_per_trade_usdc: float = 20.0
-    min_net_profit_pct: float = 0.85
+    live_trading_active: bool = False  # Requires BOTH POLYMARKET_LIVE=true AND this toggle ON
+    demo_mode: str = "taker_only"      # "taker_only" or "maker_sim" (live trading ONLY runs taker_only)
+    stake_per_trade_usdc: float = 10.0
+    min_net_profit_pct: float = 0.50
     max_concurrent_trades: int = 8
     scan_interval_sec: float = 0.5
+
 
 config = PolyConfig()
 
@@ -55,12 +66,19 @@ active_markets_meta: Dict[str, dict] = {}
 local_books: Dict[str, dict] = {}
 latest_markets: List[dict] = []
 trade_history: List[dict] = []
+live_history: List[dict] = []
 activity_logs: List[str] = []
 ws_clients: List[WebSocket] = []
-ws_tick_age_ms: int = 0
 last_ws_msg_ts: float = 0.0
 active_slugs: set = set()
+live_active_slugs: Dict[str, float] = {}     # slug -> end_ts
+live_cooldown_until: Dict[str, float] = {}   # slug -> timestamp
 state_lock = asyncio.Lock()
+live_lock = asyncio.Lock()
+
+live_client = None
+live_wallet_status = "NOT CONNECTED (DEMO ONLY)"
+
 
 def log_event(msg: str):
     ts = time.strftime("%H:%M:%S")
@@ -70,12 +88,16 @@ def log_event(msg: str):
         activity_logs.pop()
     print(entry)
 
+
 def calc_taker_fee(shares: float, price: float, rate: float, exponent: float) -> float:
     if rate <= 0 or price <= 0 or price >= 1:
         return 0.0
     return shares * rate * ((price * (1.0 - price)) ** exponent)
 
-def simulate_clob_buy(asks_dict: Dict[str, float], shares_needed: float, fee_rate: float, exponent: float, is_maker: bool) -> Optional[dict]:
+
+def simulate_clob_buy(
+    asks_dict: Dict[str, float], shares_needed: float, fee_rate: float, exponent: float, is_maker: bool
+) -> Optional[dict]:
     if not asks_dict or shares_needed <= 0:
         return None
     sorted_asks = sorted(((float(p), sz) for p, sz in asks_dict.items() if sz > 0), key=lambda x: x[0])
@@ -102,19 +124,56 @@ def simulate_clob_buy(asks_dict: Dict[str, float], shares_needed: float, fee_rat
         "total_cost": raw_cost + fee_cost,
     }
 
+
+async def init_live_client():
+    global live_client, live_wallet_status
+    if not POLY_PRIVATE_KEY or not POLY_WALLET_ADDRESS:
+        live_wallet_status = "NOT CONNECTED (DEMO ONLY)"
+        return
+    if AsyncSecureClient is None:
+        live_wallet_status = "SDK MISSING (polymarket-client)"
+        log_event("WARNING: polymarket-client package not installed.")
+        return
+    try:
+        live_client = await AsyncSecureClient.create(
+            private_key=POLY_PRIVATE_KEY,
+            wallet=POLY_WALLET_ADDRESS,
+        )
+        if ENV_LIVE_UNLOCKED:
+            live_wallet_status = f"READY ({POLY_WALLET_ADDRESS[:6]}...{POLY_WALLET_ADDRESS[-4:]})"
+            log_event(f"Live wallet connected & unlocked: {POLY_WALLET_ADDRESS[:6]}...{POLY_WALLET_ADDRESS[-4:]}")
+        else:
+            live_wallet_status = "CONNECTED BUT LOCKED (SET POLYMARKET_LIVE=true)"
+            log_event("Live wallet connected, but safety lock POLYMARKET_LIVE is false.")
+    except Exception as e:
+        live_client = None
+        live_wallet_status = f"WALLET ERROR: {str(e)[:40]}"
+        log_event(f"Failed to connect live wallet: {e}")
+
+
 def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> Optional[dict]:
     if m.get("closed"):
         return None
-    raw_tokens = m.get("clobTokenIds")
+    raw_tokens = m.get("positionIds") or m.get("clobTokenIds")
     if not raw_tokens:
         return None
     token_ids = json.loads(raw_tokens) if isinstance(raw_tokens, str) else raw_tokens
-    if len(token_ids) != 2:
+    outcomes = json.loads(m["outcomes"]) if isinstance(m.get("outcomes"), str) else (m.get("outcomes") or ["Up", "Down"])
+    if len(token_ids) != 2 or len(outcomes) < 2:
         return None
+
+    # Match Up and Down by actual name instead of blindly assuming index 0/1
+    up_idx, dn_idx = 0, 1
+    for idx, name in enumerate(outcomes):
+        low = str(name).strip().lower()
+        if low in ("up", "yes"):
+            up_idx = idx
+        elif low in ("down", "no"):
+            dn_idx = idx
+
     fs = m.get("feeSchedule") or {}
-    fees_enabled = m.get("feesEnabled", False)
-    default_rate = 0.07 if (fees_enabled and tf_label in ("5m", "15m", "1h", "4h")) else (0.04 if fees_enabled else 0.0)
-    rate = float(fs.get("rate", default_rate))
+    fees_enabled = m.get("feesEnabled", True)
+    rate = float(fs.get("rate", 0.05 if fees_enabled else 0.0))
     exp = float(fs.get("exponent", 1))
     end_dt = m.get("endDate")
     if not end_dt:
@@ -126,8 +185,8 @@ def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> O
         "slug": slug,
         "asset": asset_label,
         "tf": tf_label,
-        "up_token": token_ids[0],
-        "down_token": token_ids[1],
+        "up_token": str(token_ids[up_idx]),
+        "down_token": str(token_ids[dn_idx]),
         "fee_rate": rate,
         "fee_exp": exp,
         "secs_left": secs_left,
@@ -135,30 +194,15 @@ def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> O
         "url": f"https://polymarket.com/event/{slug}",
     }
 
+
 async def fetch_all_fast_markets(client: httpx.AsyncClient) -> Dict[str, dict]:
+    """Strictly scans 5m and 15m markets only."""
     now = int(time.time())
     slug_jobs = []
-
-    # 1. Deterministic 5m & 15m across 7 coins
     for asset in FAST_ASSETS:
         for tf, dur in SHORT_TFS:
             t_start = (now // dur) * dur
             slug_jobs.append((asset.upper(), tf, f"{asset}-updown-{tf}-{t_start}"))
-
-    # 2. Deterministic 4h across top 4 coins
-    for asset in ["btc", "eth", "sol", "xrp"]:
-        for tf, dur in MID_TFS:
-            t_start = (now // dur) * dur
-            slug_jobs.append((asset.upper(), tf, f"{asset}-updown-{tf}-{t_start}"))
-
-    # 3. Hourly (1h) ET-formatted slugs
-    et_now = datetime.now(ET_TZ)
-    month_str = et_now.strftime("%B").lower()
-    day_num = et_now.day
-    hr_12 = et_now.hour % 12 or 12
-    ampm = "am" if et_now.hour < 12 else "pm"
-    for ticker, full_name in HOURLY_ASSETS:
-        slug_jobs.append((ticker.upper(), "1h", f"{full_name}-up-or-down-{month_str}-{day_num}-{hr_12}{ampm}-et"))
 
     sem = asyncio.Semaphore(12)
 
@@ -169,8 +213,7 @@ async def fetch_all_fast_markets(client: httpx.AsyncClient) -> Dict[str, dict]:
                 arr = r.json()
                 if not arr:
                     return None
-                ev = arr[0]
-                mkts = ev.get("markets") or []
+                mkts = arr[0].get("markets") or []
                 if not mkts:
                     return None
                 return parse_gamma_market(mkts[0], slug, asset_lbl, tf_lbl)
@@ -178,29 +221,12 @@ async def fetch_all_fast_markets(client: httpx.AsyncClient) -> Dict[str, dict]:
                 return None
 
     found = await asyncio.gather(*[get_event(a, tf, s) for a, tf, s in slug_jobs])
-    result = {x["slug"]: x for x in found if x is not None}
+    return {x["slug"]: x for x in found if x is not None}
 
-    # 4. Bonus: Top Ending-Soon (<24h) general binary markets (often 0% fee!)
-    try:
-        r = await client.get(f"{GAMMA_URL}/markets", params={"active": "true", "closed": "false", "limit": 40, "order": "volume24hr", "ascending": "false"}, timeout=6.0)
-        added = 0
-        for m in (r.json() or []):
-            slug = m.get("slug") or ""
-            if not slug or slug in result:
-                continue
-            parsed = parse_gamma_market(m, slug, (m.get("question") or slug)[:12], "<24h")
-            if parsed and parsed["secs_left"] <= 86400:
-                result[slug] = parsed
-                added += 1
-                if added >= 8:
-                    break
-    except Exception:
-        pass
-
-    return result
 
 async def seed_initial_books(client: httpx.AsyncClient, token_ids: List[str]):
     sem = asyncio.Semaphore(15)
+
     async def get_book(tid):
         async with sem:
             try:
@@ -212,7 +238,9 @@ async def seed_initial_books(client: httpx.AsyncClient, token_ids: List[str]):
                 }
             except Exception:
                 pass
+
     await asyncio.gather(*[get_book(t) for t in token_ids])
+
 
 def apply_ws_event(msg: dict):
     global last_ws_msg_ts
@@ -237,6 +265,7 @@ def apply_ws_event(msg: dict):
                 local_books[tid][side_key].pop(price_str, None)
             else:
                 local_books[tid][side_key][price_str] = sz
+
 
 def evaluate_all_markets() -> List[dict]:
     now_ts = time.time()
@@ -290,40 +319,44 @@ def evaluate_all_markets() -> List[dict]:
     out.sort(key=lambda x: x["taker_net_pct"], reverse=True)
     return out
 
-def update_live_maker_fills(valid_markets: List[dict]):
+
+async def update_live_maker_fills(valid_markets: List[dict]):
     mkt_map = {m["slug"]: m for m in valid_markets}
-    for pos in demo_state["open_positions"]:
-        if pos["type"] != "MAKER BID (0% Fee)":
-            continue
-        m = mkt_map.get(pos["slug"])
-        if not m:
-            continue
-        if not pos["up_filled"] and m["up_ask"] <= pos["up_price"]:
-            pos["up_filled"] = True
-            log_event(f"WS MAKER FILL ✅ {pos['asset']} {pos['tf']} UP @ ${pos['up_price']}")
-        if not pos["dn_filled"] and m["dn_ask"] <= pos["dn_price"]:
-            pos["dn_filled"] = True
-            log_event(f"WS MAKER FILL ✅ {pos['asset']} {pos['tf']} DOWN @ ${pos['dn_price']}")
+    async with state_lock:
+        for pos in demo_state["open_positions"]:
+            if pos["type"] != "MAKER BID (0% Fee)":
+                continue
+            m = mkt_map.get(pos["slug"])
+            if not m:
+                continue
+            if not pos["up_filled"] and m["up_ask"] <= pos["up_price"]:
+                pos["up_filled"] = True
+                log_event(f"WS MAKER FILL: {pos['asset']} {pos['tf']} UP @ ${pos['up_price']}")
+            if not pos["dn_filled"] and m["dn_ask"] <= pos["dn_price"]:
+                pos["dn_filled"] = True
+                log_event(f"WS MAKER FILL: {pos['asset']} {pos['tf']} DOWN @ ${pos['dn_price']}")
+
 
 async def check_settlements(client: httpx.AsyncClient):
     now_ts = time.time()
-    still_open = []
-    for pos in list(demo_state["open_positions"]):
+    async with state_lock:
+        positions_snapshot = list(demo_state["open_positions"])
+
+    for pos in positions_snapshot:
         if now_ts < pos["settle_at"] + 10:
-            still_open.append(pos)
             continue
         try:
-            url = f"{GAMMA_URL}/events" if pos["tf"] != "<24h" else f"{GAMMA_URL}/markets"
-            r = await client.get(url, params={"slug": pos["slug"]}, timeout=5.0)
+            r = await client.get(f"{GAMMA_URL}/events", params={"slug": pos["slug"]}, timeout=5.0)
             arr = r.json()
-            mkt = None
-            if arr:
-                mkt = arr[0]["markets"][0] if (pos["tf"] != "<24h" and arr[0].get("markets")) else arr[0]
+            mkt = arr[0]["markets"][0] if (arr and arr[0].get("markets")) else None
             if mkt and mkt.get("closed"):
-                prices = json.loads(mkt["outcomePrices"]) if isinstance(mkt.get("outcomePrices"), str) else (mkt.get("outcomePrices") or ["0.5", "0.5"])
+                prices = (
+                    json.loads(mkt["outcomePrices"])
+                    if isinstance(mkt.get("outcomePrices"), str)
+                    else (mkt.get("outcomePrices") or ["0.5", "0.5"])
+                )
                 up_win, dn_win = float(prices[0]), float(prices[1])
                 if not (pos["up_filled"] and pos["dn_filled"]) and max(up_win, dn_win) < 0.99:
-                    still_open.append(pos)
                     continue
 
                 if pos["up_filled"] and pos["dn_filled"]:
@@ -341,32 +374,33 @@ async def check_settlements(client: httpx.AsyncClient):
 
                 pnl = payout - actual_cost
                 refund = pos["cost_usdc"] - actual_cost
-                async with state_lock:
-                    demo_state["locked_usdc"] = max(0.0, demo_state["locked_usdc"] - pos["cost_usdc"])
-                    demo_state["free_usdc"] += (payout + refund)
-                    demo_state["realized_pnl"] = round(demo_state["realized_pnl"] + pnl, 4)
-                    if pnl > 0:
-                        demo_state["wins"] += 1
-                    elif pnl < 0:
-                        demo_state["losses"] += 1
-                    demo_state["equity_curve"].append({
-                        "time": time.strftime("%H:%M:%S"),
-                        "equity": round(demo_state["starting_balance"] + demo_state["realized_pnl"], 2)
-                    })
-                    active_slugs.discard(pos["slug"])
 
-                trade_history.insert(0, {
-                    "id": pos["id"], "entered_at": pos["entered_at"], "asset": pos["asset"], "tf": pos["tf"],
-                    "type": pos["type"], "shares": pos["shares"], "up_price": pos["up_price"], "dn_price": pos["dn_price"],
-                    "fees_usdc": pos["fees_usdc"], "cost_usdc": round(actual_cost, 4),
-                    "status": status_lbl, "pnl": round(pnl, 4)
-                })
-                log_event(f"{status_lbl} | {pos['asset']} {pos['tf']} | Net PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
-            else:
-                still_open.append(pos)
+                # Bug fix: remove settled position inside state_lock so new trades aren't overwritten!
+                async with state_lock:
+                    if pos in demo_state["open_positions"]:
+                        demo_state["open_positions"].remove(pos)
+                        demo_state["locked_usdc"] = max(0.0, demo_state["locked_usdc"] - pos["cost_usdc"])
+                        demo_state["free_usdc"] += (payout + refund)
+                        demo_state["realized_pnl"] = round(demo_state["realized_pnl"] + pnl, 4)
+                        if pnl > 0:
+                            demo_state["wins"] += 1
+                        elif pnl < 0:
+                            demo_state["losses"] += 1
+                        demo_state["equity_curve"].append({
+                            "time": time.strftime("%H:%M:%S"),
+                            "equity": round(demo_state["starting_balance"] + demo_state["realized_pnl"], 2),
+                        })
+                        active_slugs.discard(pos["slug"])
+                        trade_history.insert(0, {
+                            "id": pos["id"], "entered_at": pos["entered_at"], "asset": pos["asset"], "tf": pos["tf"],
+                            "type": pos["type"], "shares": pos["shares"], "up_price": pos["up_price"], "dn_price": pos["dn_price"],
+                            "fees_usdc": pos["fees_usdc"], "cost_usdc": round(actual_cost, 4),
+                            "status": status_lbl, "pnl": round(pnl, 4),
+                        })
+                        log_event(f"{status_lbl} | {pos['asset']} {pos['tf']} | Net PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
         except Exception:
-            still_open.append(pos)
-    demo_state["open_positions"] = still_open
+            pass
+
 
 async def enter_demo_bundle(mkt: dict):
     slug = mkt["slug"]
@@ -380,7 +414,7 @@ async def enter_demo_bundle(mkt: dict):
             up_c = round(mkt["shares"] * up_p + (fees / 2), 4)
             dn_c = round(cost - up_c, 4)
             up_f, dn_f = True, True
-            cheap_first = "UP first" if up_p <= dn_p else "DN first"
+            cheap_first = "UP lower first" if up_p <= dn_p else "DN lower first"
             label = f"TAKER WS ({cheap_first})"
         else:
             up_p, dn_p = mkt["up_bid"], mkt["dn_bid"]
@@ -407,24 +441,172 @@ async def enter_demo_bundle(mkt: dict):
             "settle_at": mkt["end_ts"], "entered_at": time.strftime("%H:%M:%S"),
         }
         demo_state["open_positions"].append(pos)
-    log_event(f"⚡ WS ENTRY {pos['asset']} {pos['tf']} ({label}) | Cost: ${cost:.2f} -> Est +${pos['expected_pnl']:.2f}")
+    log_event(f"DEMO ENTRY {pos['asset']} {pos['tf']} ({label}) | Cost: ${cost:.2f} -> Est +${pos['expected_pnl']:.2f}")
+
+
+def _resp_filled(resp) -> bool:
+    if isinstance(resp, Exception) or resp is None:
+        return False
+    ok = bool(getattr(resp, "ok", False))
+    status = str(getattr(resp, "status", "")).lower()
+    return ok and status in ("matched", "filled")
+
+
+async def emergency_panic_exit(asset_id: str, side_label: str, shares: float, mkt: dict) -> str:
+    """Removes money from the lower-amount leg ASAP if the higher-amount leg could not be placed."""
+    log_event(f"[PANIC EXIT] Higher leg failed on {mkt['asset']} {mkt['tf']}! Pulling money out of {side_label} ({shares} sh) ASAP...")
+    for attempt in range(1, 4):
+        try:
+            sell_resp = await live_client.place_market_order(
+                asset_id=asset_id,
+                side="SELL",
+                shares=f"{shares:.2f}",
+                min_price="0.01",
+                order_type="FAK",
+            )
+            if getattr(sell_resp, "ok", False):
+                log_event(f"[PANIC EXIT OK] Removed money from {side_label} on attempt {attempt} (Order: {getattr(sell_resp, 'order_id', 'n/a')})")
+                return "PANIC_EXITED_LOWER"
+            log_event(f"[PANIC EXIT RETRY {attempt}] Rejected: {getattr(sell_resp, 'message', sell_resp)}")
+        except Exception as e:
+            log_event(f"[PANIC EXIT ERROR {attempt}] {e}")
+        await asyncio.sleep(0.1)
+    log_event(f"[CRITICAL] PANIC EXIT FAILED on {mkt['asset']} {mkt['tf']} ({side_label}) — check Polymarket UI immediately!")
+    return "PANIC_EXIT_FAILED"
+
+
+async def enter_live_bundle(mkt: dict):
+    """
+    Live real-money execution:
+    1. Always places the LOWER dollar-amount leg FIRST (FOK).
+    2. If the lower leg misses -> stop immediately ($0 spent).
+    3. If the lower leg fills -> places the HIGHER dollar-amount leg (FOK).
+    4. If the higher leg CANNOT be placed / misses -> immediately panic-sell the lower leg ASAP!
+    """
+    if not (ENV_LIVE_UNLOCKED and config.live_trading_active and live_client is not None):
+        return
+
+    now_ts = time.time()
+    slug = mkt["slug"]
+
+    async with live_lock:
+        # Clean up expired live slugs
+        for s in list(live_active_slugs.keys()):
+            if now_ts > live_active_slugs[s] + 20:
+                live_active_slugs.pop(s, None)
+
+        if slug in live_active_slugs or len(live_active_slugs) >= config.max_concurrent_trades:
+            return
+        if now_ts < live_cooldown_until.get(slug, 0):
+            return
+
+        budget = min(config.stake_per_trade_usdc, MAX_LIVE_STAKE_USDC)
+        raw_sum = max(mkt["up_ask"] + mkt["dn_ask"], 0.01)
+        target_shares = round(budget / raw_sum, 2)
+        up_usdc = round(target_shares * mkt["up_ask"], 2)
+        dn_usdc = round(target_shares * mkt["dn_ask"], 2)
+
+        if up_usdc < 1.0 or dn_usdc < 1.0:
+            log_event(f"[LIVE SKIP] {mkt['asset']} {mkt['tf']} order leg under $1 minimum (${up_usdc}/${dn_usdc}).")
+            live_cooldown_until[slug] = now_ts + 5
+            return
+
+        # Pick LOWER amount leg FIRST, HIGHER amount leg SECOND
+        up_leg = {"label": "UP", "token": mkt["up_token"], "usdc": up_usdc, "price": mkt["up_ask"]}
+        dn_leg = {"label": "DOWN", "token": mkt["down_token"], "usdc": dn_usdc, "price": mkt["dn_ask"]}
+        lower_leg, higher_leg = (up_leg, dn_leg) if up_usdc <= dn_usdc else (dn_leg, up_leg)
+
+        live_active_slugs[slug] = mkt["end_ts"]
+
+    log_event(
+        f"[LIVE STEP 1 - LOWER FIRST] {mkt['asset']} {mkt['tf']} | "
+        f"Buying {lower_leg['label']} (${lower_leg['usdc']:.2f} @ {lower_leg['price']}) first, "
+        f"then {higher_leg['label']} (${higher_leg['usdc']:.2f} @ {higher_leg['price']})"
+    )
+
+    # STEP 1: Place LOWER amount trade first (FOK)
+    try:
+        low_resp = await live_client.place_market_order(
+            asset_id=lower_leg["token"],
+            side="BUY",
+            amount=f"{lower_leg['usdc']:.2f}",
+            max_price=f"{lower_leg['price']:.2f}",
+            order_type="FOK",
+        )
+    except Exception as e:
+        low_resp = e
+
+    if not _resp_filled(low_resp):
+        live_active_slugs.pop(slug, None)
+        live_cooldown_until[slug] = time.time() + 5
+        log_event(f"[LIVE SAFE MISS] Lower leg ({lower_leg['label']}) did not fill — higher leg not sent ($0 spent).")
+        live_history.insert(0, {
+            "entered_at": time.strftime("%H:%M:%S"), "asset": mkt["asset"], "tf": mkt["tf"],
+            "slug": slug, "lower_usdc": lower_leg["usdc"], "higher_usdc": higher_leg["usdc"],
+            "status": "SAFE_MISS_LOWER",
+        })
+        return
+
+    # STEP 2: Lower leg filled -> Immediately place HIGHER amount trade (FOK)
+    try:
+        high_resp = await live_client.place_market_order(
+            asset_id=higher_leg["token"],
+            side="BUY",
+            amount=f"{higher_leg['usdc']:.2f}",
+            max_price=f"{higher_leg['price']:.2f}",
+            order_type="FOK",
+        )
+    except Exception as e:
+        high_resp = e
+
+    if _resp_filled(high_resp):
+        status = "LIVE_BOTH_FILLED"
+        log_event(f"[LIVE SUCCESS] Both Lower ({lower_leg['label']}) & Higher ({higher_leg['label']}) filled on {mkt['asset']} {mkt['tf']}!")
+    else:
+        # STEP 3: Higher leg could NOT be placed/filled -> REMOVE MONEY FROM LOWER MARKET ASAP!
+        filled_shares = float(
+            getattr(low_resp, "size_matched", None)
+            or getattr(low_resp, "taking_amount", None)
+            or target_shares
+        )
+        status = await emergency_panic_exit(lower_leg["token"], lower_leg["label"], filled_shares, mkt)
+        live_active_slugs.pop(slug, None)
+        live_cooldown_until[slug] = time.time() + 10
+
+    live_history.insert(0, {
+        "entered_at": time.strftime("%H:%M:%S"),
+        "asset": mkt["asset"],
+        "tf": mkt["tf"],
+        "slug": slug,
+        "lower_usdc": lower_leg["usdc"],
+        "higher_usdc": higher_leg["usdc"],
+        "status": status,
+    })
+
 
 async def process_realtime_edge():
     global latest_markets
     valid = evaluate_all_markets()
     latest_markets = valid
-    update_live_maker_fills(valid)
-    if config.freestyle_demo_active:
-        for m in valid:
-            if m["secs_left"] < 25:
-                continue
-            edge = m["taker_net_pct"] if config.demo_mode == "taker_only" else m["maker_net_pct"]
-            if edge >= config.min_net_profit_pct:
-                await enter_demo_bundle(m)
+    await update_live_maker_fills(valid)
+    for m in valid:
+        if m["secs_left"] < 25:
+            continue
+        edge = m["taker_net_pct"] if config.demo_mode == "taker_only" else m["maker_net_pct"]
+        if config.freestyle_demo_active and edge >= config.min_net_profit_pct:
+            await enter_demo_bundle(m)
+        # Live real-money trades ONLY fire when taker_net_pct meets threshold (never fake maker_sim)
+        if (
+            ENV_LIVE_UNLOCKED
+            and config.live_trading_active
+            and m["taker_net_pct"] >= config.min_net_profit_pct
+        ):
+            await enter_live_bundle(m)
+
 
 async def ws_stream_worker():
     global active_markets_meta, last_ws_msg_ts
-    log_event("Starting Multi-Window WebSocket Engine (5m/15m/1h/4h/<24h)...")
+    log_event("Starting 5m & 15m WebSocket Speed Engine (BTC, ETH, SOL, XRP, DOGE, BNB, HYPE)...")
     async with httpx.AsyncClient() as client:
         while True:
             try:
@@ -435,7 +617,7 @@ async def ws_stream_worker():
                     token_ids.extend([m["up_token"], m["down_token"]])
 
                 if not token_ids:
-                    log_event("Waiting for active markets...")
+                    log_event("Waiting for active 5m & 15m markets...")
                     await asyncio.sleep(3)
                     continue
 
@@ -445,7 +627,7 @@ async def ws_stream_worker():
                 async with websockets.connect(WS_MARKET_URL, ping_interval=None, open_timeout=10) as ws:
                     await ws.send(json.dumps({"assets_ids": token_ids, "type": "market"}))
                     last_ws_msg_ts = time.time()
-                    log_event(f"WS Connected! Streaming {len(active_markets_meta)} markets (5m/15m/1h/4h/<24h).")
+                    log_event(f"WS Connected! Streaming {len(active_markets_meta)} 5m/15m markets.")
 
                     async def pinger():
                         while True:
@@ -475,17 +657,23 @@ async def ws_stream_worker():
                 log_event(f"WS worker error: {e}")
                 await asyncio.sleep(2)
 
+
 def build_payload() -> dict:
     age = int((time.time() - last_ws_msg_ts) * 1000) if last_ws_msg_ts else 0
     mkts = latest_markets or evaluate_all_markets()
     return {
         "config": config.model_dump(),
+        "live_status": live_wallet_status,
+        "env_live_unlocked": ENV_LIVE_UNLOCKED,
+        "max_live_stake": MAX_LIVE_STAKE_USDC,
         "demo": demo_state,
         "latency_ms": age,
         "markets": mkts[:20],
         "history": trade_history[:50],
+        "live_history": live_history[:20],
         "logs": activity_logs[:30],
     }
+
 
 async def ui_and_settlement_loop():
     global latest_markets
@@ -502,49 +690,134 @@ async def ui_and_settlement_loop():
                     try:
                         await ws.send_json(payload)
                     except Exception:
-                        ws_clients.remove(ws)
+                        if ws in ws_clients:
+                            ws_clients.remove(ws)
             except Exception as e:
                 log_event(f"UI broadcast error: {e}")
             await asyncio.sleep(config.scan_interval_sec)
 
-@app.on_event("startup")
-async def startup_event():
-    asyncio.create_task(ws_stream_worker())
-    asyncio.create_task(ui_and_settlement_loop())
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    await init_live_client()
+    t1 = asyncio.create_task(ws_stream_worker())
+    t2 = asyncio.create_task(ui_and_settlement_loop())
+    yield
+    t1.cancel()
+    t2.cancel()
+
+
+app = FastAPI(title="Polymarket 5m & 15m WebSocket Speed Engine", lifespan=lifespan)
+
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "alive"}
+
 
 @app.get("/")
 async def dashboard():
     with open("templates/index.html", "r", encoding="utf-8") as f:
         return HTMLResponse(f.read())
 
-@app.get("/api/export/csv")
-async def export_csv():
+
+def rows_to_csv_response(rows: List[dict], filename: str, priority_cols: List[str]) -> StreamingResponse:
     buf = io.StringIO()
-    writer = csv.writer(buf)
-    writer.writerow(["ID", "Entered_At", "Asset", "Timeframe", "Mode", "Shares", "Up_Price", "Down_Price", "Fees_USDC", "Actual_Cost_USDC", "Status", "Net_PnL_USDC"])
-    for h in trade_history:
-        writer.writerow([
-            h.get("id"), h.get("entered_at"), h.get("asset"), h.get("tf"), h.get("type"),
-            h.get("shares"), h.get("up_price"), h.get("dn_price"), h.get("fees_usdc"),
-            h.get("cost_usdc"), h.get("status"), h.get("pnl")
-        ])
+    if not rows:
+        buf.write("message\nNo records found\n")
+    else:
+        all_keys = []
+        seen = set()
+        for col in priority_cols:
+            if any(col in r for r in rows) and col not in seen:
+                all_keys.append(col)
+                seen.add(col)
+        for r in rows:
+            for k, v in r.items():
+                if k not in seen and not isinstance(v, (dict, list)):
+                    all_keys.append(k)
+                    seen.add(k)
+
+        writer = csv.DictWriter(buf, fieldnames=all_keys, extrasaction="ignore")
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: r.get(k, "") for k in all_keys})
+
     buf.seek(0)
     return StreamingResponse(
         iter([buf.getvalue()]),
         media_type="text/csv",
-        headers={"Content-Disposition": "attachment; filename=polymarket_demo_results.csv"},
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
     )
+
+
+@app.get("/api/export/csv")
+@app.get("/api/export/demo.csv")
+async def export_demo_csv():
+    async with state_lock:
+        rows = list(trade_history) + [
+            {**p, "status": "OPEN", "pnl": p.get("expected_pnl")} for p in demo_state["open_positions"]
+        ]
+    priority = [
+        "id", "entered_at", "asset", "tf", "type", "shares",
+        "up_price", "dn_price", "fees_usdc", "cost_usdc", "status", "pnl", "slug"
+    ]
+    return rows_to_csv_response(rows, "polymarket_5m_15m_demo_results.csv", priority)
+
+
+@app.get("/api/export/polymarket.csv")
+async def export_polymarket_csv(wallet: str, kind: str = "positions"):
+    wallet = wallet.strip()
+    if not wallet.startswith("0x") or len(wallet) != 42:
+        return JSONResponse({"error": "Invalid wallet address (expected 0x... 42 chars)"}, status_code=400)
+    if kind not in ("positions", "trades", "activity"):
+        return JSONResponse({"error": "kind must be positions, trades, or activity"}, status_code=400)
+
+    url = f"https://data-api.polymarket.com/v2/{kind}"
+    all_rows: List[dict] = []
+    cursor: Optional[str] = None
+
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        for _ in range(30):
+            params = {"user": wallet, "limit": 500}
+            if cursor:
+                params["cursor"] = cursor
+            r = await client.get(url, params=params)
+            if r.status_code != 200:
+                return JSONResponse(
+                    {"error": f"Polymarket API error {r.status_code}", "detail": r.text[:300]}, status_code=502
+                )
+            payload = r.json()
+            batch = payload.get("data") if isinstance(payload, dict) else payload
+            if not batch:
+                break
+            all_rows.extend(batch)
+            cursor = payload.get("pagination", {}).get("next_cursor") if isinstance(payload, dict) else None
+            if not cursor:
+                break
+
+    priority = [
+        "timestamp", "created_at", "title", "slug", "outcome", "side",
+        "size", "avg_price", "price", "usdc_size", "initial_value",
+        "current_value", "cash_pnl", "realized_pnl", "percent_pnl",
+        "status", "redeemable", "condition_id", "transaction_hash",
+    ]
+    return rows_to_csv_response(all_rows, f"polymarket_{kind}_{wallet[:8]}.csv", priority)
+
 
 @app.post("/api/config")
 async def update_config(new_cfg: PolyConfig):
     global config
+    if new_cfg.live_trading_active and not ENV_LIVE_UNLOCKED:
+        new_cfg.live_trading_active = False
+        log_event("Blocked live trading toggle: set POLYMARKET_LIVE=true in Render Environment first.")
     config = new_cfg
-    log_event(f"Config updated | Mode: {config.demo_mode} | Stake: ${config.stake_per_trade_usdc} | MinProfit: {config.min_net_profit_pct}%")
+    log_event(
+        f"Config updated | Demo: {config.freestyle_demo_active} ({config.demo_mode}) | "
+        f"Live: {config.live_trading_active} | Stake: ${config.stake_per_trade_usdc} | MinProfit: {config.min_net_profit_pct}%"
+    )
     return {"status": "ok"}
+
 
 @app.post("/api/demo/reset")
 async def reset_demo(starting_balance: float = 100.0):
@@ -559,6 +832,7 @@ async def reset_demo(starting_balance: float = 100.0):
     log_event(f"Demo Wallet reset to ${starting_balance:.2f} USDC.")
     return {"status": "ok"}
 
+
 @app.post("/api/test/{slug}")
 async def manual_test(slug: str):
     m = next((x for x in latest_markets if x["slug"] == slug), None)
@@ -566,6 +840,7 @@ async def manual_test(slug: str):
         return {"status": "error"}
     await enter_demo_bundle(m)
     return {"status": "ok"}
+
 
 @app.websocket("/ws")
 async def ws_endpoint(websocket: WebSocket):
