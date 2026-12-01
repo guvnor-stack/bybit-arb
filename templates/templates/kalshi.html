@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Kalshi × Polymarket 15m Cross-Venue Arbitrage</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body class="bg-slate-950 text-slate-100 min-h-screen p-5 font-sans">
+  <div class="max-w-7xl mx-auto space-y-5">
+
+    <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
+      <div>
+        <h1 class="text-2xl font-bold text-emerald-400">Kalshi × Polymarket 15m Arbitrage</h1>
+        <p class="text-xs text-slate-400">Cross-Exchange BTC • ETH • SOL • XRP | Both Fees Subtracted | Lower-First + Panic Exit</p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <a href="/" class="px-3 py-2 rounded-lg font-bold bg-sky-600 hover:bg-sky-500 text-xs">← Back to Poly 5m/15m</a>
+        <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">Kalshi Ping: -- ms</span>
+        <button onclick="toggleShadow()" id="shadowBtn" class="px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs">Loading...</button>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
+      <div class="lg:col-span-3 bg-slate-900 border border-emerald-500/30 rounded-xl p-4">
+        <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
+          <h2 class="text-sm font-bold uppercase tracking-wider text-emerald-400">Kalshi × Polymarket Shadow Live Wallet</h2>
+          <div class="flex items-center gap-2">
+            <input id="resetBalInput" type="number" value="100" class="w-20 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
+            <button onclick="resetDemo()" class="px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded text-xs font-semibold">Reset $</button>
+          </div>
+        </div>
+        <div class="grid grid-cols-2 sm:grid-cols-5 gap-3 mb-3">
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Equity</div><div id="eqVal" class="text-lg font-bold">$100.00</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Settled PnL</div><div id="pnlVal" class="text-lg font-bold text-emerald-400">+$0.00</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Free / Locked</div><div id="flVal" class="text-sm font-semibold">$100 / $0</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Combined Fees</div><div id="feeVal" class="text-sm font-semibold text-amber-300">$0.00</div></div>
+          <div class="bg-slate-950/60 p-3 rounded border border-slate-800"><div class="text-xs text-slate-400">Settled W / L</div><div id="wlVal" class="text-sm font-semibold">0 / 0</div></div>
+        </div>
+        <div class="h-32"><canvas id="equityChart"></canvas></div>
+      </div>
+
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <h2 class="text-sm font-bold uppercase tracking-wider text-emerald-400">Cross-Venue Settings</h2>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Stake Per Pair (USD)</label>
+          <input id="stakeInput" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm font-bold text-emerald-400" />
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1">Min Net Profit % (After Both Fees)</label>
+          <input id="minProfitInput" type="number" step="0.1" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
+        </div>
+        <p class="text-[11px] text-slate-400">Tests both <b>Kalshi YES + Poly DOWN</b> and <b>Poly UP + Kalshi NO</b> on the same 15m window.</p>
+        <button onclick="saveConfig()" class="w-full bg-emerald-600 hover:bg-emerald-500 py-2 rounded font-semibold text-xs">Apply Settings</button>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+      <h2 class="text-base font-semibold mb-2">Live Kalshi × Polymarket 15-Minute Pairs</h2>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs text-left">
+          <thead class="text-slate-400 border-b border-slate-800">
+            <tr>
+              <th class="py-2">Asset / Time Left</th>
+              <th>K-YES + P-DN (Raw)</th>
+              <th>P-UP + K-NO (Raw)</th>
+              <th>Both Fees</th>
+              <th>Best Net (After Fees)</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="pairTable" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 class="text-sm font-semibold mb-2">Open Cross-Venue Pairs</h2>
+        <div id="openPosBox" class="space-y-2 text-xs text-slate-400">No open cross-venue pairs.</div>
+      </div>
+      <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+        <h2 class="text-sm font-semibold mb-2">Kalshi × Polymarket Live Logs</h2>
+        <div id="logsBox" class="h-40 overflow-y-auto font-mono text-xs space-y-1 text-slate-400"></div>
+      </div>
+    </div>
+
+    <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h2 class="text-sm font-semibold">Kalshi × Polymarket Shadow Ledger</h2>
+        <a href="/api/kalshi/export/demo.csv" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-semibold">Download Kalshi×Poly CSV</a>
+      </div>
+      <div class="overflow-x-auto">
+        <table class="w-full text-xs text-left">
+          <thead class="text-slate-400 border-b border-slate-800">
+            <tr><th class="py-2">Entered</th><th>Asset</th><th>Direction</th><th>Cost</th><th>Status</th><th>Net PnL</th></tr>
+          </thead>
+          <tbody id="histTable" class="divide-y divide-slate-800"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let cfg = null, initDone = false;
+    const eqChart = new Chart(document.getElementById('equityChart').getContext('2d'), {
+      type: 'line',
+      data: { labels: [], datasets: [{ data: [], borderColor: '#34d399', backgroundColor: 'rgba(52,211,153,0.1)', fill: true, tension: 0.3 }] },
+      options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
+    });
+
+    function connectWS() {
+      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/kalshi`);
+      ws.onmessage = (e) => {
+        const d = JSON.parse(e.data);
+        cfg = d.config;
+        if (!initDone) {
+          document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
+          document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
+          initDone = true;
+        }
+        document.getElementById('pingBadge').textContent = `Kalshi Ping: ${d.latency_ms} ms`;
+        const btn = document.getElementById('shadowBtn');
+        btn.textContent = cfg.shadow_active ? 'Shadow Arb: ON' : 'Shadow Arb: OFF';
+        btn.className = cfg.shadow_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
+
+        const demo = d.demo;
+        document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
+        document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
+        document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
+        document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
+        document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
+        eqChart.data.labels = demo.equity_curve.map(x => x.time);
+        eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
+        eqChart.update('none');
+
+        document.getElementById('pairTable').innerHTML = d.pairs.length ? d.pairs.map(p => `
+          <tr>
+            <td class="py-2 font-bold">${p.asset} 15m <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(p.secs_left/60)}m ${p.secs_left%60}s left</span></td>
+            <td class="font-mono">$${p.k_yes_ask} + $${p.p_dn_ask} = <b>$${p.sum_a}</b></td>
+            <td class="font-mono">$${p.p_up_ask} + $${p.k_no_ask} = <b>$${p.sum_b}</b></td>
+            <td class="text-amber-300">$${p.best_fee}</td>
+            <td class="font-bold ${p.best_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${p.best_dir}: ${p.best_pct}% ($${p.best_usdc})</td>
+            <td class="space-x-1">
+              <button onclick="testPair('${p.asset}')" class="px-2 py-1 bg-emerald-600 rounded font-semibold">Shadow Test</button>
+              <a href="${p.kalshi_url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Kalshi</a>
+              <a href="${p.poly_url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Poly</a>
+            </td>
+          </tr>
+        `).join('') : '<tr><td colspan="6" class="py-4 text-center text-slate-500">Matching Kalshi & Polymarket 15m windows...</td></tr>';
+
+        document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
+          <div class="p-2 bg-slate-800 rounded flex justify-between"><span><b>${p.asset}</b> (${p.dir})</span><span class="text-emerald-400">Est +$${p.expected_pnl}</span></div>
+        `).join('') : 'No open cross-venue pairs.';
+        document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
+        document.getElementById('histTable').innerHTML = d.history.map(h => `
+          <tr><td class="py-1.5">${h.entered_at}</td><td class="font-bold">${h.asset}</td><td>${h.dir}</td><td>$${h.cost_usdc}</td><td>${h.status}</td>
+          <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td></tr>
+        `).join('');
+      };
+      ws.onclose = () => setTimeout(connectWS, 2000);
+    }
+    connectWS();
+
+    async function saveConfig(tShadow = null) {
+      if (!cfg) return;
+      await fetch('/api/kalshi/config', {
+        method: 'POST', headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({
+          ...cfg,
+          shadow_active: tShadow !== null ? tShadow : cfg.shadow_active,
+          stake_per_trade_usdc: parseFloat(document.getElementById('stakeInput').value),
+          min_net_profit_pct: parseFloat(document.getElementById('minProfitInput').value),
+        })
+      });
+    }
+    function toggleShadow() { if (cfg) saveConfig(!cfg.shadow_active); }
+    async function resetDemo() { await fetch(`/api/kalshi/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); }
+    async function testPair(asset) { await fetch(`/api/kalshi/test/${asset}`, { method: 'POST' }); }
+  </script>
+</body>
+</html>
