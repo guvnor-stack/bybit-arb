@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Polymarket 5m & 15m WebSocket Scanner + Demo</title>
+  <title>Polymarket 5m & 15m WebSocket Speed Engine</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -12,15 +12,18 @@
 
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
       <div>
-        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m WebSocket Scanner + Demo</h1>
-        <p class="text-xs text-slate-400">Live BTC • ETH • SOL • XRP Windows • Step 2 Real-Time WebSocket Speed</p>
+        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Speed Engine</h1>
+        <p class="text-xs text-slate-400">WebSocket Stream • Lower-Leg-First + Panic Exit • Demo & Real Wallet CSV P/L</p>
       </div>
-      <div class="flex items-center gap-2">
-        <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">Tick Age: -- ms</span>
-        <button onclick="toggleDemo()" id="demoBtn" class="px-4 py-2 rounded-lg font-bold bg-emerald-600 text-sm">Loading...</button>
+      <div class="flex flex-wrap items-center gap-2">
+        <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">WS Age: -- ms</span>
+        <span id="liveBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-amber-300">Wallet: Checking...</span>
+        <button onclick="toggleDemo()" id="demoBtn" class="px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs">Loading...</button>
+        <button onclick="toggleLive()" id="liveBtn" class="px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs">Live Auto: OFF</button>
       </div>
     </div>
 
+    <!-- Demo Account + Settings -->
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
       <div class="lg:col-span-3 bg-slate-900 border border-sky-500/30 rounded-xl p-4">
         <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
@@ -45,6 +48,7 @@
         <div>
           <label class="block text-xs text-slate-400 mb-1">Stake Per Bundle (USDC)</label>
           <input id="stakeInput" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm font-bold text-emerald-400" />
+          <p id="liveCapNote" class="text-[10px] text-slate-400 mt-1">Live safety cap: $5.00 max per trade</p>
         </div>
         <div>
           <label class="block text-xs text-slate-400 mb-1">Min Net Profit %</label>
@@ -54,13 +58,14 @@
           <label class="block text-xs text-slate-400 mb-1">Demo Execution Mode</label>
           <select id="modeSelect" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-xs">
             <option value="taker_only">Instant Taker (Risk-Free after fees)</option>
-            <option value="maker_sim">0% Fee Maker Bid (Realistic Live Fills)</option>
+            <option value="maker_sim">0% Fee Maker Bid Spreads (Demo Only)</option>
           </select>
         </div>
         <button onclick="saveConfig()" class="w-full bg-indigo-600 hover:bg-indigo-500 py-2 rounded font-semibold text-xs">Apply Settings</button>
       </div>
     </div>
 
+    <!-- Live 5m & 15m Markets Table -->
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
       <h2 class="text-base font-semibold mb-2">Live 5-Min & 15-Min Polymarket Order Books (Real-Time WebSocket)</h2>
       <div class="overflow-x-auto">
@@ -82,26 +87,34 @@
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Open Positions & Live Fill Status</h2>
+        <h2 class="text-sm font-semibold mb-2">Open Demo Positions Waiting for 5m/15m Settlement</h2>
         <div id="openPosBox" class="space-y-2 text-xs text-slate-400">No open bundles.</div>
       </div>
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Live Engine Logs</h2>
+        <h2 class="text-sm font-semibold mb-2">Live Engine & Panic-Exit Logs</h2>
         <div id="logsBox" class="h-40 overflow-y-auto font-mono text-xs space-y-1 text-slate-400"></div>
       </div>
     </div>
 
+    <!-- Ledger + CSV P/L Extractor -->
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-      <div class="flex justify-between items-center mb-2">
-        <h2 class="text-sm font-semibold">Settled 5m / 15m Demo Ledger</h2>
-        <a href="/api/export/csv" download="polymarket_demo_results.csv" class="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-bold text-white">
-          ⬇ Export CSV
-        </a>
+      <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h2 class="text-sm font-semibold">Settled 5m / 15m Demo Ledger & CSV P/L Extractor</h2>
+        <div class="flex flex-wrap items-center gap-2">
+          <a href="/api/export/demo.csv" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-semibold">Download Demo CSV</a>
+          <input id="polyWalletInput" type="text" placeholder="0x... Polymarket Wallet" class="w-48 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs font-mono" />
+          <select id="polyKindSelect" class="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs">
+            <option value="positions">Positions + P/L</option>
+            <option value="trades">All Trade Fills</option>
+            <option value="activity">All Activity</option>
+          </select>
+          <button onclick="downloadRealPnl()" class="px-3 py-1 bg-sky-600 hover:bg-sky-500 rounded text-xs font-semibold">Extract Real P/L CSV</button>
+        </div>
       </div>
       <div class="overflow-x-auto">
         <table class="w-full text-xs text-left">
           <thead class="text-slate-400 border-b border-slate-800">
-            <tr><th class="py-2">Entered</th><th>Market</th><th>Type</th><th>Actual Cost</th><th>Status</th><th>Net PnL</th></tr>
+            <tr><th class="py-2">Entered</th><th>Market</th><th>Type</th><th>Cost</th><th>Status</th><th>Net PnL</th></tr>
           </thead>
           <tbody id="histTable" class="divide-y divide-slate-800"></tbody>
         </table>
@@ -110,89 +123,119 @@
   </div>
 
   <script>
-    let cfg = null, initDone = false;
+    let cfg = null, initDone = false, envLiveUnlocked = false;
     const eqChart = new Chart(document.getElementById('equityChart').getContext('2d'), {
       type: 'line',
       data: { labels: [], datasets: [{ data: [], borderColor: '#38bdf8', backgroundColor: 'rgba(56,189,248,0.1)', fill: true, tension: 0.3 }] },
       options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
     });
 
-    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-    ws.onmessage = (e) => {
-      const d = JSON.parse(e.data);
-      cfg = d.config;
-      if (!initDone) {
-        document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
-        document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
-        document.getElementById('modeSelect').value = cfg.demo_mode;
-        initDone = true;
-      }
-      document.getElementById('pingBadge').textContent = `Tick Age: ${d.latency_ms} ms`;
-      const btn = document.getElementById('demoBtn');
-      btn.textContent = cfg.freestyle_demo_active ? 'Stop Freestyle Demo' : 'Start Freestyle Demo';
-      btn.className = cfg.freestyle_demo_active ? 'px-4 py-2 rounded-lg font-bold bg-rose-600 text-sm' : 'px-4 py-2 rounded-lg font-bold bg-emerald-600 text-sm';
+    function connectWS() {
+      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+      ws.onmessage = (e) => {
+        const d = JSON.parse(e.data);
+        cfg = d.config;
+        envLiveUnlocked = d.env_live_unlocked;
+        if (!initDone) {
+          document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
+          document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
+          document.getElementById('modeSelect').value = cfg.demo_mode;
+          initDone = true;
+        }
+        document.getElementById('pingBadge').textContent = `WS Age: ${d.latency_ms} ms`;
+        document.getElementById('liveBadge').textContent = `Wallet: ${d.live_status}`;
+        document.getElementById('liveCapNote').textContent = `Live safety cap: $${d.max_live_stake.toFixed(2)} max per trade`;
 
-      const demo = d.demo;
-      document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
-      document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
-      document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
-      document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
-      document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
+        const btn = document.getElementById('demoBtn');
+        btn.textContent = cfg.freestyle_demo_active ? 'Demo Auto: ON' : 'Demo Auto: OFF';
+        btn.className = cfg.freestyle_demo_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
 
-      eqChart.data.labels = demo.equity_curve.map(x => x.time);
-      eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
-      eqChart.update('none');
+        const lBtn = document.getElementById('liveBtn');
+        lBtn.textContent = cfg.live_trading_active ? 'Live Auto: ON' : 'Live Auto: OFF';
+        lBtn.className = cfg.live_trading_active ? 'px-3 py-2 rounded-lg font-bold bg-rose-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
 
-      document.getElementById('mktTable').innerHTML = d.markets.length ? d.markets.map(m => `
-        <tr>
-          <td class="py-2 font-bold">${m.asset} ${m.tf} <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(m.secs_left/60)}m ${m.secs_left%60}s left</span></td>
-          <td class="font-mono">$${m.up_ask} + $${m.dn_ask} = <b>$${m.raw_ask_sum}</b></td>
-          <td class="text-amber-300">$${m.taker_fees_usdc}</td>
-          <td class="font-bold ${m.taker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${m.taker_net_pct}% ($${m.taker_net_usdc})</td>
-          <td class="font-bold ${m.maker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-slate-300'}">${m.maker_net_pct}% ($${m.up_bid}+$${m.dn_bid})</td>
-          <td class="space-x-1">
-            <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Demo</button>
-            <a href="${m.url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Open</a>
-          </td>
-        </tr>
-      `).join('') : '<tr><td colspan="6" class="py-4 text-center text-slate-500">Connecting to Polymarket WebSocket...</td></tr>';
+        const demo = d.demo;
+        document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
+        document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
+        document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
+        document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
+        document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
 
-      document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
-        <div class="p-2 bg-slate-800 rounded flex justify-between items-center">
-          <span><b>${p.asset} ${p.tf}</b> (${p.type})</span>
-          <span class="font-mono text-[11px]">Up: ${p.up_filled ? '✅' : '⏳'} | Dn: ${p.dn_filled ? '✅' : '⏳'}</span>
-        </div>
-      `).join('') : 'No open bundles.';
+        eqChart.data.labels = demo.equity_curve.map(x => x.time);
+        eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
+        eqChart.update('none');
 
-      document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
-      document.getElementById('histTable').innerHTML = d.history.map(h => `
-        <tr>
-          <td class="py-1.5">${h.entered_at}</td>
-          <td class="font-bold">${h.asset} ${h.tf}</td>
-          <td>${h.type}</td>
-          <td>$${h.cost_usdc}</td>
-          <td>${h.status}</td>
-          <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td>
-        </tr>
-      `).join('');
-    };
+        document.getElementById('mktTable').innerHTML = d.markets.length ? d.markets.map(m => `
+          <tr>
+            <td class="py-2 font-bold">${m.asset} ${m.tf} <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(m.secs_left/60)}m ${m.secs_left%60}s left</span></td>
+            <td class="font-mono">$${m.up_ask} + $${m.dn_ask} = <b>$${m.raw_ask_sum}</b></td>
+            <td class="text-amber-300">$${m.taker_fees_usdc}</td>
+            <td class="font-bold ${m.taker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${m.taker_net_pct}% ($${m.taker_net_usdc})</td>
+            <td class="font-bold ${m.maker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-slate-300'}">${m.maker_net_pct}% ($${m.up_bid}+$${m.dn_bid})</td>
+            <td class="space-x-1">
+              <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Demo</button>
+              <a href="${m.url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Open</a>
+            </td>
+          </tr>
+        `).join('') : '<tr><td colspan="6" class="py-4 text-center text-slate-500">Loading 5m & 15m Polymarket windows...</td></tr>';
 
-    async function saveConfig(toggle = null) {
+        document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
+          <div class="p-2 bg-slate-800 rounded flex justify-between">
+            <span><b>${p.asset} ${p.tf}</b> (${p.type})</span>
+            <span class="text-sky-400">Est +$${p.expected_pnl}</span>
+          </div>
+        `).join('') : 'No open bundles.';
+
+        document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
+        document.getElementById('histTable').innerHTML = d.history.map(h => `
+          <tr>
+            <td class="py-1.5">${h.entered_at}</td>
+            <td class="font-bold">${h.asset} ${h.tf}</td>
+            <td>${h.type}</td>
+            <td>$${h.cost_usdc}</td>
+            <td>${h.status}</td>
+            <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td>
+          </tr>
+        `).join('');
+      };
+      ws.onclose = () => setTimeout(connectWS, 2000);
+    }
+    connectWS();
+
+    async function saveConfig(toggleDemoVal = null, toggleLiveVal = null) {
       if (!cfg) return;
       await fetch('/api/config', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           ...cfg,
-          freestyle_demo_active: toggle !== null ? toggle : cfg.freestyle_demo_active,
+          freestyle_demo_active: toggleDemoVal !== null ? toggleDemoVal : cfg.freestyle_demo_active,
+          live_trading_active: toggleLiveVal !== null ? toggleLiveVal : cfg.live_trading_active,
           stake_per_trade_usdc: parseFloat(document.getElementById('stakeInput').value),
           min_net_profit_pct: parseFloat(document.getElementById('minProfitInput').value),
           demo_mode: document.getElementById('modeSelect').value,
         })
       });
     }
-    function toggleDemo() { if (cfg) saveConfig(!cfg.freestyle_demo_active); }
+    function toggleDemo() { if (cfg) saveConfig(!cfg.freestyle_demo_active, null); }
+    function toggleLive() {
+      if (!cfg) return;
+      if (!cfg.live_trading_active && !envLiveUnlocked) {
+        alert('Safety lock is ON. Add POLYMARKET_PRIVATE_KEY, POLYMARKET_WALLET_ADDRESS, and POLYMARKET_LIVE=true in Render Environment Variables first.');
+        return;
+      }
+      saveConfig(null, !cfg.live_trading_active);
+    }
     async function resetDemo() { await fetch(`/api/demo/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); }
     async function testTrade(slug) { await fetch(`/api/test/${slug}`, { method: 'POST' }); }
+    function downloadRealPnl() {
+      const wallet = document.getElementById('polyWalletInput').value.trim();
+      const kind = document.getElementById('polyKindSelect').value;
+      if (!wallet.startsWith('0x') || wallet.length !== 42) {
+        alert('Paste your valid 0x... Polymarket profile/deposit wallet address first.');
+        return;
+      }
+      window.location.href = `/api/export/polymarket.csv?wallet=${encodeURIComponent(wallet)}&kind=${kind}`;
+    }
   </script>
 </body>
 </html>
