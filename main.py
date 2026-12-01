@@ -27,7 +27,10 @@ except ImportError:
 GAMMA_URL = "https://gamma-api.polymarket.com"
 CLOB_URL = "https://clob.polymarket.com"
 WS_MARKET_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
-KALSHI_API_URL = "https://external-api.kalshi.com/trade-api/v2"
+KALSHI_API_URLS = [
+    "https://api.elections.kalshi.com/trade-api/v2",
+    "https://external-api.kalshi.com/trade-api/v2",
+]
 
 FAST_ASSETS = ["btc", "eth", "sol", "xrp", "doge", "bnb", "hype"]
 SHORT_TFS = [("5m", 300), ("15m", 900)]
@@ -42,7 +45,7 @@ MAX_LIVE_STAKE_USDC = float(os.environ.get("MAX_LIVE_STAKE_USDC", "5.0"))
 class PolyConfig(BaseModel):
     freestyle_demo_active: bool = True
     live_trading_active: bool = False
-    demo_mode: str = "shadow_live"     # "shadow_live" or "taker_only"
+    demo_mode: str = "shadow_live"
     stake_per_trade_usdc: float = 10.0
     min_net_profit_pct: float = 0.50
     max_concurrent_trades: int = 8
@@ -88,6 +91,7 @@ kalshi_ws_clients: List[WebSocket] = []
 
 last_ws_msg_ts: float = 0.0
 kalshi_latency_ms: int = 0
+kalshi_base_url: str = KALSHI_API_URLS[0]
 poly_active_slugs: set = set()
 kalshi_active_pairs: set = set()
 poly_cooldown: Dict[str, float] = {}
@@ -176,6 +180,10 @@ def parse_kalshi_book(raw_json: dict) -> Tuple[List[Tuple[float, float]], List[T
     fp = raw_json.get("orderbook_fp") or {}
     yb_raw = fp.get("yes_dollars") or []
     nb_raw = fp.get("no_dollars") or []
+    if not yb_raw and not nb_raw and raw_json.get("orderbook"):
+        ob = raw_json["orderbook"]
+        yb_raw = [[float(p) / 100.0, float(sz)] for p, sz in (ob.get("yes") or [])]
+        nb_raw = [[float(p) / 100.0, float(sz)] for p, sz in (ob.get("no") or [])]
 
     yes_bids = sorted(((float(p), float(sz)) for p, sz in yb_raw if float(sz) > 0), key=lambda x: x[0], reverse=True)
     no_bids = sorted(((float(p), float(sz)) for p, sz in nb_raw if float(sz) > 0), key=lambda x: x[0], reverse=True)
@@ -228,16 +236,14 @@ async def init_live_client():
         return
     try:
         live_client = await AsyncSecureClient.create(private_key=POLY_PRIVATE_KEY, wallet=POLY_WALLET_ADDRESS)
-        if ENV_LIVE_UNLOCKED:
-            live_wallet_status = f"READY ({POLY_WALLET_ADDRESS[:6]}...{POLY_WALLET_ADDRESS[-4:]})"
-        else:
-            live_wallet_status = "CONNECTED BUT LOCKED (SET POLYMARKET_LIVE=true)"
+        live_wallet_status = (
+            f"READY ({POLY_WALLET_ADDRESS[:6]}...{POLY_WALLET_ADDRESS[-4:]})"
+            if ENV_LIVE_UNLOCKED else "CONNECTED BUT LOCKED (SET POLYMARKET_LIVE=true)"
+        )
     except Exception as e:
         live_client = None
         live_wallet_status = f"WALLET ERROR: {str(e)[:35]}"
 
-
-# ======================== POLYMARKET DISCOVERY & WS ========================
 
 def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> Optional[dict]:
     if m.get("closed"):
@@ -287,6 +293,8 @@ async def fetch_all_fast_markets(client: httpx.AsyncClient) -> Dict[str, dict]:
         async with sem:
             try:
                 r = await client.get(f"{GAMMA_URL}/events", params={"slug": slug}, timeout=6.0)
+                if r.status_code != 200:
+                    return None
                 arr = r.json()
                 mkts = arr[0].get("markets") if arr else None
                 return parse_gamma_market(mkts[0], slug, a, tf) if mkts else None
@@ -304,6 +312,8 @@ async def seed_initial_books(client: httpx.AsyncClient, token_ids: List[str]):
         async with sem:
             try:
                 r = await client.get(f"{CLOB_URL}/book", params={"token_id": tid}, timeout=5.0)
+                if r.status_code != 200:
+                    return
                 data = r.json()
                 local_books[tid] = {
                     "bids": {str(x["price"]): float(x["size"]) for x in (data.get("bids") or [])},
@@ -378,10 +388,7 @@ def evaluate_poly_markets() -> List[dict]:
     return out
 
 
-# ======================== POLYMARKET SIMULTANEOUS SHADOW & LIVE ========================
-
 async def enter_poly_shadow(mkt: dict):
-    """Fires BOTH UP and DOWN at the exact same millisecond (simultaneous 25ms check)."""
     slug, now_ts = mkt["slug"], time.time()
     if poly_cfg.demo_mode != "shadow_live":
         async with poly_lock:
@@ -420,12 +427,8 @@ async def enter_poly_shadow(mkt: dict):
         return simulate_poly_buy(asks, shares, mkt["fee_rate"], mkt["fee_exp"], max_p)
 
     try:
-        # Fire BOTH at once after single 25ms network travel time
         await asyncio.sleep(0.025)
-        up_fill, dn_fill = await asyncio.gather(
-            check_leg(mkt["up_token"], mkt["up_ask"]),
-            check_leg(mkt["down_token"], mkt["dn_ask"]),
-        )
+        up_fill, dn_fill = await asyncio.gather(check_leg(mkt["up_token"], mkt["up_ask"]), check_leg(mkt["down_token"], mkt["dn_ask"]))
 
         if up_fill and dn_fill:
             total_cost = round(up_fill["total_cost"] + dn_fill["total_cost"], 4)
@@ -456,7 +459,6 @@ async def enter_poly_shadow(mkt: dict):
                 })
             log_poly(f"[SHADOW SAFE MISS] {mkt['asset']} {mkt['tf']} both vanished ($0 spent).")
         else:
-            # Only ONE filled -> automatic Panic Exit on whichever side filled!
             filled_lbl = "UP" if up_fill else "DOWN"
             filled_tok = mkt["up_token"] if up_fill else mkt["down_token"]
             filled_obj = up_fill or dn_fill
@@ -528,7 +530,6 @@ def _resp_filled(resp) -> bool:
 
 
 async def enter_live_poly(mkt: dict):
-    """Fires BOTH UP and DOWN FOK simultaneously via asyncio.gather + Panic Exit if only 1 fills."""
     if not (ENV_LIVE_UNLOCKED and poly_cfg.live_trading_active and live_client is not None):
         return
     now_ts, slug = time.time(), mkt["slug"]
@@ -575,30 +576,33 @@ async def enter_live_poly(mkt: dict):
         live_cooldown[slug] = time.time() + 10
 
 
-# ======================== KALSHI x POLYMARKET SIMULTANEOUS ENGINE ========================
-
 async def refresh_kalshi_15m_markets():
-    global kalshi_markets_cache
+    global kalshi_markets_cache, kalshi_base_url
     new_cache = {}
     for asset, series in KALSHI_15M_SERIES.items():
-        try:
-            r = await http_client.get(f"{KALSHI_API_URL}/markets", params={"series_ticker": series, "status": "open", "limit": 4}, timeout=5.0)
-            mkts = r.json().get("markets") or []
-            if not mkts:
+        for base in KALSHI_API_URLS:
+            try:
+                r = await http_client.get(f"{base}/markets", params={"series_ticker": series, "status": "open", "limit": 4}, timeout=5.0)
+                if r.status_code != 200:
+                    continue
+                kalshi_base_url = base
+                mkts = r.json().get("markets") or []
+                if mkts:
+                    mkts.sort(key=lambda x: x.get("close_time") or "")
+                    m = mkts[0]
+                    close_dt = m.get("close_time")
+                    end_ts = datetime.fromisoformat(close_dt.replace("Z", "+00:00")).timestamp() if close_dt else 0
+                    if end_ts - time.time() > 20:
+                        new_cache[asset] = {
+                            "asset": asset, "ticker": m["ticker"], "title": m.get("title") or f"{asset} 15m",
+                            "end_ts": end_ts, "url": f"https://kalshi.com/markets/{series.lower()}",
+                        }
+                break
+            except Exception:
                 continue
-            mkts.sort(key=lambda x: x.get("close_time") or "")
-            m = mkts[0]
-            close_dt = m.get("close_time")
-            end_ts = datetime.fromisoformat(close_dt.replace("Z", "+00:00")).timestamp() if close_dt else 0
-            if end_ts - time.time() <= 20:
-                continue
-            new_cache[asset] = {
-                "asset": asset, "ticker": m["ticker"], "title": m.get("title") or f"{asset} 15m",
-                "end_ts": end_ts, "url": f"https://kalshi.com/markets/{series.lower()}",
-            }
-        except Exception:
-            continue
     kalshi_markets_cache = new_cache
+    if not new_cache:
+        log_kalshi("No open Kalshi 15m markets found yet (retrying)...")
 
 
 async def scan_kalshi_poly_pairs():
@@ -607,14 +611,19 @@ async def scan_kalshi_poly_pairs():
         await refresh_kalshi_15m_markets()
 
     poly_15m_map = {m["asset"]: m for m in latest_poly_markets if m["tf"] == "15m"}
+    if not poly_15m_map:
+        return
+
     t0 = time.time()
 
     async def eval_pair(asset: str, km: dict) -> Optional[dict]:
         pm = poly_15m_map.get(asset)
-        if not pm or abs(km["end_ts"] - pm["end_ts"]) > 120:
+        if not pm or abs(km["end_ts"] - pm["end_ts"]) > 180:
             return None
         try:
-            r = await http_client.get(f"{KALSHI_API_URL}/markets/{km['ticker']}/orderbook", timeout=5.0)
+            r = await http_client.get(f"{kalshi_base_url}/markets/{km['ticker']}/orderbook", timeout=5.0)
+            if r.status_code != 200:
+                return None
             k_yes_asks, k_no_asks, _, _ = parse_kalshi_book(r.json())
             if not (k_yes_asks and k_no_asks):
                 return None
@@ -677,16 +686,9 @@ async def scan_kalshi_poly_pairs():
 
 
 async def enter_kalshi_poly_shadow(pair: dict):
-    """
-    Fires Kalshi AND Polymarket AT THE EXACT SAME TIME (single 25ms travel check).
-    If only one exchange fills -> automatically panic-exits that side immediately!
-    """
     pair_key, now_ts = f"{pair['kalshi_ticker']}|{pair['poly_slug']}", time.time()
-
     async with kalshi_lock:
-        if pair_key in kalshi_active_pairs or len(kalshi_demo["open_positions"]) >= kalshi_cfg.max_concurrent_trades:
-            return
-        if now_ts < kalshi_cooldown.get(pair_key, 0):
+        if pair_key in kalshi_active_pairs or len(kalshi_demo["open_positions"]) >= kalshi_cfg.max_concurrent_trades or now_ts < kalshi_cooldown.get(pair_key, 0):
             return
         shares = round(pair["best_shares"], 2)
         if pair["best_dir"] == "K_YES + P_DN":
@@ -695,14 +697,13 @@ async def enter_kalshi_poly_shadow(pair: dict):
         else:
             k_leg = {"venue": "KALSHI", "side": "NO", "price": pair["k_no_ask"], "usdc": round(shares * pair["k_no_ask"], 2)}
             p_leg = {"venue": "POLY", "side": "UP", "token": pair["poly_up_token"], "price": pair["p_up_ask"], "usdc": round(shares * pair["p_up_ask"], 2)}
-
         if shares < 5.0 or k_leg["usdc"] < 1.0 or p_leg["usdc"] < 1.0 or kalshi_demo["free_usdc"] < kalshi_cfg.stake_per_trade_usdc:
             kalshi_cooldown[pair_key] = now_ts + 5
             return
         kalshi_active_pairs.add(pair_key)
 
     async def check_kalshi():
-        r = await http_client.get(f"{KALSHI_API_URL}/markets/{pair['kalshi_ticker']}/orderbook")
+        r = await http_client.get(f"{kalshi_base_url}/markets/{pair['kalshi_ticker']}/orderbook")
         y_asks, n_asks, _, _ = parse_kalshi_book(r.json())
         return simulate_kalshi_buy(y_asks if k_leg["side"] == "YES" else n_asks, shares, k_leg["price"])
 
@@ -712,10 +713,8 @@ async def enter_kalshi_poly_shadow(pair: dict):
         return simulate_poly_buy(asks, shares, pair["poly_fee_rate"], pair["poly_fee_exp"], p_leg["price"])
 
     try:
-        # Fire BOTH exchanges simultaneously!
         await asyncio.sleep(0.025)
         k_fill, p_fill = await asyncio.gather(check_kalshi(), check_poly())
-
         if k_fill and p_fill:
             total_cost = round(k_fill["total_cost"] + p_fill["total_cost"], 4)
             total_fees = round(k_fill["fee_cost"] + p_fill["fee_cost"], 4)
@@ -738,26 +737,19 @@ async def enter_kalshi_poly_shadow(pair: dict):
             async with kalshi_lock:
                 kalshi_active_pairs.discard(pair_key)
                 kalshi_cooldown[pair_key] = time.time() + 5
-                kalshi_history.insert(0, {
-                    "entered_at": time.strftime("%H:%M:%S"), "asset": pair["asset"], "dir": pair["best_dir"],
-                    "shares": shares, "fees_usdc": 0.0, "cost_usdc": 0.0, "status": "SAFE MISS (BOTH)", "pnl": 0.0,
-                })
+                kalshi_history.insert(0, {"entered_at": time.strftime("%H:%M:%S"), "asset": pair["asset"], "dir": pair["best_dir"], "shares": shares, "fees_usdc": 0.0, "cost_usdc": 0.0, "status": "SAFE MISS (BOTH)", "pnl": 0.0})
             log_kalshi(f"[SAFE MISS] {pair['asset']} both moved before arrival ($0 spent).")
         else:
-            # Only one filled -> panic exit whichever venue filled!
             await asyncio.sleep(0.025)
             if k_fill:
-                filled_leg = k_leg
-                fill_obj = k_fill
-                r_ex = await http_client.get(f"{KALSHI_API_URL}/markets/{pair['kalshi_ticker']}/orderbook")
+                filled_leg, fill_obj = k_leg, k_fill
+                r_ex = await http_client.get(f"{kalshi_base_url}/markets/{pair['kalshi_ticker']}/orderbook")
                 _, _, y_bids, n_bids = parse_kalshi_book(r_ex.json())
                 sell = simulate_kalshi_sell(y_bids if k_leg["side"] == "YES" else n_bids, shares)
             else:
-                filled_leg = p_leg
-                fill_obj = p_fill
+                filled_leg, fill_obj = p_leg, p_fill
                 r_ex = await http_client.get(f"{CLOB_URL}/book", params={"token_id": p_leg["token"]})
                 sell = simulate_poly_sell(r_ex.json().get("bids") or [], shares, pair["poly_fee_rate"], pair["poly_fee_exp"])
-
             buy_cost = fill_obj["total_cost"]
             pnl = sell["net"] - buy_cost
             fees = fill_obj["fee_cost"] + sell["fee"]
@@ -772,11 +764,7 @@ async def enter_kalshi_poly_shadow(pair: dict):
                 else:
                     kalshi_demo["losses"] += 1
                 kalshi_demo["equity_curve"].append({"time": time.strftime("%H:%M:%S"), "equity": round(kalshi_demo["starting_balance"] + kalshi_demo["realized_pnl"], 2)})
-                kalshi_history.insert(0, {
-                    "entered_at": time.strftime("%H:%M:%S"), "asset": pair["asset"], "dir": pair["best_dir"],
-                    "shares": shares, "fees_usdc": round(fees, 4), "cost_usdc": round(buy_cost, 4),
-                    "status": f"PANIC EXIT ({filled_leg['venue']})", "pnl": round(pnl, 4),
-                })
+                kalshi_history.insert(0, {"entered_at": time.strftime("%H:%M:%S"), "asset": pair["asset"], "dir": pair["best_dir"], "shares": shares, "fees_usdc": round(fees, 4), "cost_usdc": round(buy_cost, 4), "status": f"PANIC EXIT ({filled_leg['venue']})", "pnl": round(pnl, 4)})
             log_kalshi(f"[PANIC EXIT] Sold {filled_leg['venue']} @ ${sell['avg_price']:.3f} | PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
     except Exception as e:
         async with kalshi_lock:
@@ -794,7 +782,7 @@ async def check_kalshi_settlements():
             continue
         try:
             rk, rp = await asyncio.gather(
-                http_client.get(f"{KALSHI_API_URL}/markets/{pos['kalshi_ticker']}", timeout=5.0),
+                http_client.get(f"{kalshi_base_url}/markets/{pos['kalshi_ticker']}", timeout=5.0),
                 http_client.get(f"{GAMMA_URL}/events", params={"slug": pos["poly_slug"]}, timeout=5.0),
             )
             km = rk.json().get("market") or {}
@@ -803,22 +791,14 @@ async def check_kalshi_settlements():
             k_res = str(km.get("result") or "").lower()
             if k_res not in ("yes", "no") or not (pm and pm.get("closed")):
                 continue
-
             prices = json.loads(pm["outcomePrices"]) if isinstance(pm.get("outcomePrices"), str) else (pm.get("outcomePrices") or ["0.5", "0.5"])
-            p_up_won = float(prices[0]) >= 0.99
-            p_dn_won = float(prices[1]) >= 0.99
+            p_up_won, p_dn_won = float(prices[0]) >= 0.99, float(prices[1]) >= 0.99
             if not (p_up_won or p_dn_won):
                 continue
-
-            if pos["dir"] == "K_YES + P_DN":
-                legs_won = (1 if k_res == "yes" else 0) + (1 if p_dn_won else 0)
-            else:
-                legs_won = (1 if k_res == "no" else 0) + (1 if p_up_won else 0)
-
+            legs_won = ((1 if k_res == "yes" else 0) + (1 if p_dn_won else 0)) if pos["dir"] == "K_YES + P_DN" else ((1 if k_res == "no" else 0) + (1 if p_up_won else 0))
             payout = pos["shares"] * legs_won
             pnl = payout - pos["cost_usdc"]
             status_lbl = "SETTLED ($1.00/pair)" if legs_won == 2 else f"ORACLE SPLIT ({legs_won}/2 WON!)"
-
             async with kalshi_lock:
                 if pos in kalshi_demo["open_positions"]:
                     kalshi_demo["open_positions"].remove(pos)
@@ -831,17 +811,11 @@ async def check_kalshi_settlements():
                         kalshi_demo["losses"] += 1
                     kalshi_demo["equity_curve"].append({"time": time.strftime("%H:%M:%S"), "equity": round(kalshi_demo["starting_balance"] + kalshi_demo["realized_pnl"], 2)})
                     kalshi_active_pairs.discard(pos["pair_key"])
-                    kalshi_history.insert(0, {
-                        "entered_at": pos["entered_at"], "asset": pos["asset"], "dir": pos["dir"],
-                        "shares": pos["shares"], "fees_usdc": pos["fees_usdc"], "cost_usdc": pos["cost_usdc"],
-                        "status": status_lbl, "pnl": round(pnl, 4),
-                    })
+                    kalshi_history.insert(0, {"entered_at": pos["entered_at"], "asset": pos["asset"], "dir": pos["dir"], "shares": pos["shares"], "fees_usdc": pos["fees_usdc"], "cost_usdc": pos["cost_usdc"], "status": status_lbl, "pnl": round(pnl, 4)})
                     log_kalshi(f"{status_lbl} | {pos['asset']} | Net PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
         except Exception:
             pass
 
-
-# ======================== SHARED WORKERS & API ROUTES ========================
 
 async def process_realtime_edge():
     global latest_poly_markets
@@ -865,9 +839,11 @@ async def ws_stream_worker():
             active_markets_meta = await fetch_all_fast_markets(http_client)
             token_ids = [t for m in active_markets_meta.values() for t in (m["up_token"], m["down_token"])]
             if not token_ids:
+                log_poly("No active 5m/15m Polymarket windows found — retrying in 3s...")
                 await asyncio.sleep(3)
                 continue
             await seed_initial_books(http_client, token_ids)
+            last_ws_msg_ts = time.time()
             await process_realtime_edge()
 
             async with websockets.connect(WS_MARKET_URL, ping_interval=15, ping_timeout=10, open_timeout=10) as ws:
@@ -901,7 +877,7 @@ async def ws_stream_worker():
             log_poly("WS reconnecting (Polymarket reset the line)...")
             await asyncio.sleep(0.5)
         except Exception as e:
-            log_poly(f"WS worker error: {e}")
+            log_poly(f"WS fallback REST tick ({e})")
             await asyncio.sleep(2)
 
 
@@ -941,7 +917,7 @@ async def ui_and_settlement_loop():
 
 
 async def kalshi_scanner_loop():
-    log_kalshi("Started Kalshi x Polymarket 15m Cross-Venue Scanner (BTC, ETH, SOL, XRP)...")
+    log_kalshi("Started Kalshi x Polymarket 15m Scanner (BTC, ETH, SOL, XRP)...")
     while True:
         try:
             await check_kalshi_settlements()
@@ -981,7 +957,7 @@ def load_template(filename: str) -> HTMLResponse:
         if os.path.exists(path):
             with open(path, "r", encoding="utf-8") as f:
                 return HTMLResponse(f.read())
-    return HTMLResponse(f"<h3>Missing file: templates/{filename}</h3><p>Create templates/{filename} on GitHub.</p>", status_code=404)
+    return HTMLResponse(f"<h3>Missing file: templates/{filename}</h3>", status_code=404)
 
 
 @app.api_route("/health", methods=["GET", "HEAD"])
@@ -997,6 +973,16 @@ async def poly_dashboard():
 @app.get("/kalshi")
 async def kalshi_dashboard():
     return load_template("kalshi.html")
+
+
+@app.get("/api/state")
+async def get_poly_state():
+    return build_poly_payload()
+
+
+@app.get("/api/kalshi/state")
+async def get_kalshi_state():
+    return build_kalshi_payload()
 
 
 def rows_to_csv_response(rows: List[dict], filename: str, priority_cols: List[str]) -> StreamingResponse:
@@ -1073,4 +1059,70 @@ async def update_poly_cfg(new_cfg: PolyConfig):
 
 @app.post("/api/kalshi/config")
 async def update_kalshi_cfg(new_cfg: KalshiArbConfig):
-    gl
+    global kalshi_cfg
+    kalshi_cfg = new_cfg
+    log_kalshi(f"Config updated | Stake: ${kalshi_cfg.stake_per_trade_usdc} | MinProfit: {kalshi_cfg.min_net_profit_pct}%")
+    return {"status": "ok"}
+
+
+@app.post("/api/demo/reset")
+async def reset_poly(starting_balance: float = 100.0):
+    async with poly_lock:
+        poly_demo.update(new_wallet(starting_balance))
+        poly_active_slugs.clear()
+        poly_cooldown.clear()
+        poly_history.clear()
+    return {"status": "ok"}
+
+
+@app.post("/api/kalshi/reset")
+async def reset_kalshi(starting_balance: float = 100.0):
+    async with kalshi_lock:
+        kalshi_demo.update(new_wallet(starting_balance))
+        kalshi_active_pairs.clear()
+        kalshi_cooldown.clear()
+        kalshi_history.clear()
+    log_kalshi(f"Kalshi x Poly wallet reset to ${starting_balance:.2f}")
+    return {"status": "ok"}
+
+
+@app.post("/api/test/{slug}")
+async def test_poly(slug: str):
+    m = next((x for x in latest_poly_markets if x["slug"] == slug), None)
+    if m:
+        asyncio.create_task(enter_poly_shadow(m))
+    return {"status": "ok" if m else "error"}
+
+
+@app.post("/api/kalshi/test/{asset}")
+async def test_kalshi(asset: str):
+    p = next((x for x in latest_kalshi_pairs if x["asset"] == asset.upper()), None)
+    if p:
+        asyncio.create_task(enter_kalshi_poly_shadow(p))
+    return {"status": "ok" if p else "error"}
+
+
+@app.websocket("/ws")
+async def ws_poly(websocket: WebSocket):
+    await websocket.accept()
+    poly_ws_clients.append(websocket)
+    try:
+        await websocket.send_json(build_poly_payload())
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        if websocket in poly_ws_clients:
+            poly_ws_clients.remove(websocket)
+
+
+@app.websocket("/ws/kalshi")
+async def ws_kalshi(websocket: WebSocket):
+    await websocket.accept()
+    kalshi_ws_clients.append(websocket)
+    try:
+        await websocket.send_json(build_kalshi_payload())
+        while True:
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        if websocket in kalshi_ws_clients:
+            kalshi_ws_clients.remove(websocket)
