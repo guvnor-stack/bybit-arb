@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Polymarket 5m & 15m Shadow Live Bot</title>
+  <title>Polymarket 5m & 15m Taker Shadow Live</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -12,10 +12,11 @@
 
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
       <div>
-        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Shadow Live Engine</h1>
-        <p class="text-xs text-slate-400">25ms Real-Book Dress Rehearsal • Lower-First + Panic Exit • Demo & Real Wallet CSV P/L</p>
+        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Taker Shadow Live</h1>
+        <p class="text-xs text-slate-400">25ms Real-Book Dress Rehearsal • Lower-First + Panic Exit</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
+        <a href="/maker" class="px-3 py-2 rounded-lg font-bold bg-indigo-600 hover:bg-indigo-500 text-xs">Open 0% Maker Page →</a>
         <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">WS Age: -- ms</span>
         <span id="liveBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-amber-300">Wallet: Checking...</span>
         <button onclick="toggleDemo()" id="demoBtn" class="px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs">Loading...</button>
@@ -23,11 +24,10 @@
       </div>
     </div>
 
-    <!-- Demo Account + Settings -->
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
       <div class="lg:col-span-3 bg-slate-900 border border-sky-500/30 rounded-xl p-4">
         <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
-          <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">5m / 15m Shadow Live Wallet (No Real $ Needed)</h2>
+          <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">Taker Shadow Live Wallet</h2>
           <div class="flex items-center gap-2">
             <input id="resetBalInput" type="number" value="100" class="w-20 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
             <button onclick="resetDemo()" class="px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded text-xs font-semibold">Reset $</button>
@@ -44,11 +44,10 @@
       </div>
 
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 class="text-sm font-bold uppercase tracking-wider text-indigo-400">Strategy & Stake</h2>
+        <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">Taker Strategy</h2>
         <div>
           <label class="block text-xs text-slate-400 mb-1">Stake Per Bundle (USDC)</label>
           <input id="stakeInput" type="number" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-sm font-bold text-emerald-400" />
-          <p id="liveCapNote" class="text-[10px] text-slate-400 mt-1">Live safety cap: $5.00 max per trade</p>
         </div>
         <div>
           <label class="block text-xs text-slate-400 mb-1">Min Net Profit %</label>
@@ -57,27 +56,24 @@
         <div>
           <label class="block text-xs text-slate-400 mb-1">Simulation Mode</label>
           <select id="modeSelect" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-xs">
-            <option value="shadow_live">Shadow Live (25ms Delay + Real Book + Panic Exit)</option>
-            <option value="taker_only">Instant Taker (Ideal No-Delay)</option>
-            <option value="maker_sim">0% Fee Maker Bid Spreads</option>
+            <option value="shadow_live">Shadow Live (25ms + Panic Exit)</option>
+            <option value="taker_only">Instant Taker (Ideal)</option>
           </select>
         </div>
-        <button onclick="saveConfig()" class="w-full bg-indigo-600 hover:bg-indigo-500 py-2 rounded font-semibold text-xs">Apply Settings</button>
+        <button onclick="saveConfig()" class="w-full bg-sky-600 hover:bg-sky-500 py-2 rounded font-semibold text-xs">Apply Settings</button>
       </div>
     </div>
 
-    <!-- Live 5m & 15m Markets Table -->
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-      <h2 class="text-base font-semibold mb-2">Live 5-Min & 15-Min Polymarket Order Books (Real-Time WebSocket)</h2>
+      <h2 class="text-base font-semibold mb-2">Live 5m & 15m Polymarket Taker Books</h2>
       <div class="overflow-x-auto">
         <table class="w-full text-xs text-left">
           <thead class="text-slate-400 border-b border-slate-800">
             <tr>
               <th class="py-2">Market / Time Left</th>
-              <th>Up Ask / Dn Ask (Sum)</th>
+              <th>Up Ask + Dn Ask (Sum)</th>
               <th>Taker Fee</th>
               <th>Taker Net (Risk-Free)</th>
-              <th>Maker Bid Edge (0% Fee)</th>
               <th>Action</th>
             </tr>
           </thead>
@@ -88,21 +84,20 @@
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Open Positions Waiting for 5m/15m Settlement</h2>
+        <h2 class="text-sm font-semibold mb-2">Open Taker Positions</h2>
         <div id="openPosBox" class="space-y-2 text-xs text-slate-400">No open bundles.</div>
       </div>
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Live Engine & Shadow Panic-Exit Logs</h2>
+        <h2 class="text-sm font-semibold mb-2">Taker Engine & Panic-Exit Logs</h2>
         <div id="logsBox" class="h-40 overflow-y-auto font-mono text-xs space-y-1 text-slate-400"></div>
       </div>
     </div>
 
-    <!-- Ledger + CSV P/L Extractor -->
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h2 class="text-sm font-semibold">Shadow & Demo Trade Ledger + CSV Extractor</h2>
+        <h2 class="text-sm font-semibold">Taker Ledger & CSV P/L Extractor</h2>
         <div class="flex flex-wrap items-center gap-2">
-          <a href="/api/export/demo.csv" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-semibold">Download Demo CSV</a>
+          <a href="/api/export/demo.csv" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-semibold">Download Taker CSV</a>
           <input id="polyWalletInput" type="text" placeholder="0x... Polymarket Wallet" class="w-48 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs font-mono" />
           <select id="polyKindSelect" class="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs">
             <option value="positions">Positions + P/L</option>
@@ -145,12 +140,9 @@
         }
         document.getElementById('pingBadge').textContent = `WS Age: ${d.latency_ms} ms`;
         document.getElementById('liveBadge').textContent = `Wallet: ${d.live_status}`;
-        document.getElementById('liveCapNote').textContent = `Live safety cap: $${d.max_live_stake.toFixed(2)} max per trade`;
-
         const btn = document.getElementById('demoBtn');
         btn.textContent = cfg.freestyle_demo_active ? 'Shadow Auto: ON' : 'Shadow Auto: OFF';
         btn.className = cfg.freestyle_demo_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
-
         const lBtn = document.getElementById('liveBtn');
         lBtn.textContent = cfg.live_trading_active ? 'Live Auto: ON' : 'Live Auto: OFF';
         lBtn.className = cfg.live_trading_active ? 'px-3 py-2 rounded-lg font-bold bg-rose-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
@@ -161,7 +153,6 @@
         document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
         document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
         document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
-
         eqChart.data.labels = demo.equity_curve.map(x => x.time);
         eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
         eqChart.update('none');
@@ -172,45 +163,34 @@
             <td class="font-mono">$${m.up_ask} + $${m.dn_ask} = <b>$${m.raw_ask_sum}</b></td>
             <td class="text-amber-300">$${m.taker_fees_usdc}</td>
             <td class="font-bold ${m.taker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${m.taker_net_pct}% ($${m.taker_net_usdc})</td>
-            <td class="font-bold ${m.maker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-slate-300'}">${m.maker_net_pct}% ($${m.up_bid}+$${m.dn_bid})</td>
             <td class="space-x-1">
               <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Shadow Test</button>
               <a href="${m.url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Open</a>
             </td>
           </tr>
-        `).join('') : '<tr><td colspan="6" class="py-4 text-center text-slate-500">Loading 5m & 15m Polymarket windows...</td></tr>';
+        `).join('') : '<tr><td colspan="5" class="py-4 text-center text-slate-500">Loading 5m & 15m markets...</td></tr>';
 
         document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
-          <div class="p-2 bg-slate-800 rounded flex justify-between">
-            <span><b>${p.asset} ${p.tf}</b> (${p.type})</span>
-            <span class="text-sky-400">Est +$${p.expected_pnl}</span>
-          </div>
+          <div class="p-2 bg-slate-800 rounded flex justify-between"><span><b>${p.asset} ${p.tf}</b> (${p.type})</span><span class="text-sky-400">Est +$${p.expected_pnl}</span></div>
         `).join('') : 'No open bundles.';
-
         document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
         document.getElementById('histTable').innerHTML = d.history.map(h => `
-          <tr>
-            <td class="py-1.5">${h.entered_at}</td>
-            <td class="font-bold">${h.asset} ${h.tf}</td>
-            <td>${h.type}</td>
-            <td>$${h.cost_usdc}</td>
-            <td>${h.status}</td>
-            <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td>
-          </tr>
+          <tr><td class="py-1.5">${h.entered_at}</td><td class="font-bold">${h.asset} ${h.tf}</td><td>${h.type}</td><td>$${h.cost_usdc}</td><td>${h.status}</td>
+          <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td></tr>
         `).join('');
       };
       ws.onclose = () => setTimeout(connectWS, 2000);
     }
     connectWS();
 
-    async function saveConfig(toggleDemoVal = null, toggleLiveVal = null) {
+    async function saveConfig(tDemo = null, tLive = null) {
       if (!cfg) return;
       await fetch('/api/config', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({
           ...cfg,
-          freestyle_demo_active: toggleDemoVal !== null ? toggleDemoVal : cfg.freestyle_demo_active,
-          live_trading_active: toggleLiveVal !== null ? toggleLiveVal : cfg.live_trading_active,
+          freestyle_demo_active: tDemo !== null ? tDemo : cfg.freestyle_demo_active,
+          live_trading_active: tLive !== null ? tLive : cfg.live_trading_active,
           stake_per_trade_usdc: parseFloat(document.getElementById('stakeInput').value),
           min_net_profit_pct: parseFloat(document.getElementById('minProfitInput').value),
           demo_mode: document.getElementById('modeSelect').value,
@@ -220,22 +200,16 @@
     function toggleDemo() { if (cfg) saveConfig(!cfg.freestyle_demo_active, null); }
     function toggleLive() {
       if (!cfg) return;
-      if (!cfg.live_trading_active && !envLiveUnlocked) {
-        alert('Safety lock is ON. Add POLYMARKET_PRIVATE_KEY, POLYMARKET_WALLET_ADDRESS, and POLYMARKET_LIVE=true in Render Environment Variables first.');
-        return;
-      }
+      if (!cfg.live_trading_active && !envLiveUnlocked) { alert('Safety lock ON. Set POLYMARKET_LIVE=true in Render Environment first.'); return; }
       saveConfig(null, !cfg.live_trading_active);
     }
     async function resetDemo() { await fetch(`/api/demo/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); }
     async function testTrade(slug) { await fetch(`/api/test/${slug}`, { method: 'POST' }); }
     function downloadRealPnl() {
-      const wallet = document.getElementById('polyWalletInput').value.trim();
-      const kind = document.getElementById('polyKindSelect').value;
-      if (!wallet.startsWith('0x') || wallet.length !== 42) {
-        alert('Paste your valid 0x... Polymarket profile/deposit wallet address first.');
-        return;
-      }
-      window.location.href = `/api/export/polymarket.csv?wallet=${encodeURIComponent(wallet)}&kind=${kind}`;
+      const w = document.getElementById('polyWalletInput').value.trim();
+      const k = document.getElementById('polyKindSelect').value;
+      if (!w.startsWith('0x') || w.length !== 42) { alert('Paste your valid 0x... Polymarket wallet first.'); return; }
+      window.location.href = `/api/export/polymarket.csv?wallet=${encodeURIComponent(w)}&kind=${k}`;
     }
   </script>
 </body>
