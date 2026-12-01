@@ -24,9 +24,9 @@ class PolyConfig(BaseModel):
     freestyle_demo_active: bool = True
     demo_mode: str = "taker_only"
     stake_per_trade_usdc: float = 10.0
-    min_net_profit_pct: float = 1.50   # Filters out tiny $0.05 scrapes!
+    min_net_profit_pct: float = 1.50
     max_concurrent_trades: int = 4
-    scan_interval_sec: float = 0.5     # UI refresh cadence (bot reacts in <5ms on WS!)
+    scan_interval_sec: float = 0.5
 
 config = PolyConfig()
 
@@ -139,7 +139,6 @@ async def fetch_active_fast_markets(client: httpx.AsyncClient) -> Dict[str, dict
     return {x["slug"]: x for x in res if x is not None}
 
 async def seed_initial_books(client: httpx.AsyncClient, token_ids: List[str]):
-    """Load initial REST snapshots once per 5m window so books are instant before WS ticks arrive."""
     async def get_book(tid):
         try:
             r = await client.get(f"{CLOB_URL}/book", params={"token_id": tid}, timeout=5.0)
@@ -179,50 +178,55 @@ def apply_ws_event(msg: dict):
 def evaluate_all_markets() -> List[dict]:
     now_ts = time.time()
     out = []
-    for slug, m in active_markets_meta.items():
-        b_up = local_books.get(m["up_token"])
-        b_dn = local_books.get(m["down_token"])
-        if not b_up or not b_dn:
+    for slug, m in list(active_markets_meta.items()):
+        try:
+            b_up = local_books.get(m["up_token"])
+            b_dn = local_books.get(m["down_token"])
+            if not b_up or not b_dn:
+                continue
+
+            up_asks_valid = [float(p) for p, sz in b_up["asks"].items() if sz > 0]
+            dn_asks_valid = [float(p) for p, sz in b_dn["asks"].items() if sz > 0]
+            up_bids_valid = [float(p) for p, sz in b_up["bids"].items() if sz > 0]
+            dn_bids_valid = [float(p) for p, sz in b_dn["bids"].items() if sz > 0]
+
+            if not (up_asks_valid and dn_asks_valid and up_bids_valid and dn_bids_valid):
+                continue
+
+            up_ask, dn_ask = min(up_asks_valid), min(dn_asks_valid)
+            up_bid, dn_bid = max(up_bids_valid), max(dn_bids_valid)
+
+            raw_ask_sum = up_ask + dn_ask
+            raw_bid_sum = up_bid + dn_bid
+            est_shares = config.stake_per_trade_usdc / max(raw_ask_sum, 0.01)
+
+            t_up = simulate_clob_buy(b_up["asks"], est_shares, m["fee_rate"], m["fee_exp"], is_maker=False)
+            t_dn = simulate_clob_buy(b_dn["asks"], est_shares, m["fee_rate"], m["fee_exp"], is_maker=False)
+
+            taker_net_pct, taker_net_usdc, taker_fees, taker_total_cost = -99.0, 0.0, 0.0, 0.0
+            if t_up and t_dn:
+                taker_total_cost = t_up["total_cost"] + t_dn["total_cost"]
+                taker_fees = t_up["fee_cost"] + t_dn["fee_cost"]
+                taker_net_usdc = (est_shares * 1.0) - taker_total_cost
+                taker_net_pct = (taker_net_usdc / taker_total_cost) * 100
+
+            maker_cost = est_shares * raw_bid_sum
+            maker_net_usdc = (est_shares * 1.0) - maker_cost
+            maker_net_pct = (maker_net_usdc / max(maker_cost, 0.01)) * 100
+
+            out.append({
+                **m,
+                "secs_left": max(0, int(m["end_ts"] - now_ts)),
+                "up_ask": round(up_ask, 4), "dn_ask": round(dn_ask, 4),
+                "up_bid": round(up_bid, 4), "dn_bid": round(dn_bid, 4),
+                "raw_ask_sum": round(raw_ask_sum, 4), "raw_bid_sum": round(raw_bid_sum, 4),
+                "shares": round(est_shares, 2),
+                "taker_fees_usdc": round(taker_fees, 4), "taker_cost_usdc": round(taker_total_cost, 4),
+                "taker_net_usdc": round(taker_net_usdc, 4), "taker_net_pct": round(taker_net_pct, 2),
+                "maker_net_usdc": round(maker_net_usdc, 4), "maker_net_pct": round(maker_net_pct, 2),
+            })
+        except Exception:
             continue
-        asks_up, asks_dn = b_up["asks"], b_dn["asks"]
-        bids_up, bids_dn = b_up["bids"], b_dn["bids"]
-        if not (asks_up and asks_dn and bids_up and bids_dn):
-            continue
-
-        up_ask = min(float(p) for p, sz in asks_up.items() if sz > 0)
-        dn_ask = min(float(p) for p, sz in asks_dn.items() if sz > 0)
-        up_bid = max(float(p) for p, sz in bids_up.items() if sz > 0)
-        dn_bid = max(float(p) for p, sz in bids_dn.items() if sz > 0)
-
-        raw_ask_sum = up_ask + dn_ask
-        raw_bid_sum = up_bid + dn_bid
-        est_shares = config.stake_per_trade_usdc / max(raw_ask_sum, 0.01)
-
-        t_up = simulate_clob_buy(asks_up, est_shares, m["fee_rate"], m["fee_exp"], is_maker=False)
-        t_dn = simulate_clob_buy(asks_dn, est_shares, m["fee_rate"], m["fee_exp"], is_maker=False)
-
-        taker_net_pct, taker_net_usdc, taker_fees, taker_total_cost = -99.0, 0.0, 0.0, 0.0
-        if t_up and t_dn:
-            taker_total_cost = t_up["total_cost"] + t_dn["total_cost"]
-            taker_fees = t_up["fee_cost"] + t_dn["fee_cost"]
-            taker_net_usdc = (est_shares * 1.0) - taker_total_cost
-            taker_net_pct = (taker_net_usdc / taker_total_cost) * 100
-
-        maker_cost = est_shares * raw_bid_sum
-        maker_net_usdc = (est_shares * 1.0) - maker_cost
-        maker_net_pct = (maker_net_usdc / max(maker_cost, 0.01)) * 100
-
-        out.append({
-            **m,
-            "secs_left": max(0, int(m["end_ts"] - now_ts)),
-            "up_ask": round(up_ask, 4), "dn_ask": round(dn_ask, 4),
-            "up_bid": round(up_bid, 4), "dn_bid": round(dn_bid, 4),
-            "raw_ask_sum": round(raw_ask_sum, 4), "raw_bid_sum": round(raw_bid_sum, 4),
-            "shares": round(est_shares, 2),
-            "taker_fees_usdc": round(taker_fees, 4), "taker_cost_usdc": round(taker_total_cost, 4),
-            "taker_net_usdc": round(taker_net_usdc, 4), "taker_net_pct": round(taker_net_pct, 2),
-            "maker_net_usdc": round(maker_net_usdc, 4), "maker_net_pct": round(maker_net_pct, 2),
-        })
     out.sort(key=lambda x: x["taker_net_pct"], reverse=True)
     return out
 
@@ -356,25 +360,25 @@ async def process_realtime_edge():
                 await enter_demo_bundle(m)
 
 async def ws_stream_worker():
-    """Maintains instant Polymarket WebSocket connection + auto-renews every 5m window + 15s freeze watchdog."""
     global active_markets_meta, last_ws_msg_ts
-    log_event("Starting Polymarket Live WebSocket Engine (Step 2)...")
+    log_event("Starting Polymarket Live WebSocket Engine...")
     async with httpx.AsyncClient() as client:
         while True:
-            current_window = int(time.time()) // 300
-            active_markets_meta = await fetch_active_fast_markets(client)
-            token_ids = []
-            for m in active_markets_meta.values():
-                token_ids.extend([m["up_token"], m["down_token"]])
-
-            if not token_ids:
-                await asyncio.sleep(3)
-                continue
-
-            await seed_initial_books(client, token_ids)
-            await process_realtime_edge()
-
             try:
+                current_window = int(time.time()) // 300
+                active_markets_meta = await fetch_active_fast_markets(client)
+                token_ids = []
+                for m in active_markets_meta.values():
+                    token_ids.extend([m["up_token"], m["down_token"]])
+
+                if not token_ids:
+                    log_event("Waiting for active 5m/15m markets from Gamma...")
+                    await asyncio.sleep(3)
+                    continue
+
+                await seed_initial_books(client, token_ids)
+                await process_realtime_edge()
+
                 async with websockets.connect(WS_MARKET_URL, ping_interval=None, open_timeout=10) as ws:
                     await ws.send(json.dumps({"assets_ids": token_ids, "type": "market"}))
                     last_ws_msg_ts = time.time()
@@ -391,7 +395,7 @@ async def ws_stream_worker():
                             try:
                                 raw = await asyncio.wait_for(ws.recv(), timeout=15.0)
                             except asyncio.TimeoutError:
-                                log_event("WS silent >15s — reconnecting cleanly...")
+                                log_event("WS silent >15s — reconnecting...")
                                 break
                             if raw == "PONG":
                                 last_ws_msg_ts = time.time()
@@ -405,32 +409,38 @@ async def ws_stream_worker():
                     finally:
                         ping_task.cancel()
             except Exception as e:
-                log_event(f"WS reconnect: {e}")
+                log_event(f"WS worker error: {e}")
                 await asyncio.sleep(2)
 
+def build_payload() -> dict:
+    age = int((time.time() - last_ws_msg_ts) * 1000) if last_ws_msg_ts else 0
+    return {
+        "config": config.model_dump(),
+        "demo": demo_state,
+        "latency_ms": age,
+        "markets": latest_markets or evaluate_all_markets(),
+        "history": trade_history[:50],
+        "logs": activity_logs[:30],
+    }
+
 async def ui_and_settlement_loop():
-    global ws_tick_age_ms
+    global latest_markets
     async with httpx.AsyncClient() as client:
         while True:
             try:
                 await check_settlements(client)
-                latest = evaluate_all_markets()
-                ws_tick_age_ms = int((time.time() - last_ws_msg_ts) * 1000) if last_ws_msg_ts else 0
-                payload = {
-                    "config": config.model_dump(),
-                    "demo": demo_state,
-                    "latency_ms": ws_tick_age_ms,
-                    "markets": latest,
-                    "history": trade_history[:50],
-                    "logs": activity_logs[:30],
-                }
+            except Exception as e:
+                log_event(f"Settlement check error: {e}")
+            try:
+                latest_markets = evaluate_all_markets()
+                payload = build_payload()
                 for ws in list(ws_clients):
                     try:
                         await ws.send_json(payload)
                     except Exception:
                         ws_clients.remove(ws)
             except Exception as e:
-                log_event(f"UI loop error: {e}")
+                log_event(f"UI broadcast error: {e}")
             await asyncio.sleep(config.scan_interval_sec)
 
 @app.on_event("startup")
@@ -498,6 +508,7 @@ async def ws_endpoint(websocket: WebSocket):
     await websocket.accept()
     ws_clients.append(websocket)
     try:
+        await websocket.send_json(build_payload())
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:
