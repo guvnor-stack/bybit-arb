@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Kalshi × Polymarket 15m Cross-Venue Arbitrage</title>
+  <title>Kalshi × Polymarket 15m Arbitrage</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -13,7 +13,7 @@
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
       <div>
         <h1 class="text-2xl font-bold text-emerald-400">Kalshi × Polymarket 15m Arbitrage</h1>
-        <p class="text-xs text-slate-400">Cross-Exchange BTC • ETH • SOL • XRP | Both Fees Subtracted | Lower-First + Panic Exit</p>
+        <p class="text-xs text-slate-400">Cross-Exchange BTC • ETH • SOL • XRP | Both Fees Subtracted | Both-At-Once + Panic Exit</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <a href="/" class="px-3 py-2 rounded-lg font-bold bg-sky-600 hover:bg-sky-500 text-xs">← Back to Poly 5m/15m</a>
@@ -103,65 +103,77 @@
   </div>
 
   <script>
-    let cfg = null, initDone = false;
+    let cfg = null, initDone = false, lastWsPush = 0;
     const eqChart = new Chart(document.getElementById('equityChart').getContext('2d'), {
       type: 'line',
       data: { labels: [], datasets: [{ data: [], borderColor: '#34d399', backgroundColor: 'rgba(52,211,153,0.1)', fill: true, tension: 0.3 }] },
       options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } }
     });
 
-    function connectWS() {
-      const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/kalshi`);
-      ws.onmessage = (e) => {
-        const d = JSON.parse(e.data);
-        cfg = d.config;
-        if (!initDone) {
-          document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
-          document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
-          initDone = true;
-        }
-        document.getElementById('pingBadge').textContent = `Kalshi Ping: ${d.latency_ms} ms`;
-        const btn = document.getElementById('shadowBtn');
-        btn.textContent = cfg.shadow_active ? 'Shadow Arb: ON' : 'Shadow Arb: OFF';
-        btn.className = cfg.shadow_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
+    function renderData(d) {
+      cfg = d.config;
+      if (!initDone) {
+        document.getElementById('stakeInput').value = cfg.stake_per_trade_usdc;
+        document.getElementById('minProfitInput').value = cfg.min_net_profit_pct;
+        initDone = true;
+      }
+      document.getElementById('pingBadge').textContent = `Kalshi Ping: ${d.latency_ms} ms`;
+      const btn = document.getElementById('shadowBtn');
+      btn.textContent = cfg.shadow_active ? 'Shadow Arb: ON' : 'Shadow Arb: OFF';
+      btn.className = cfg.shadow_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
 
-        const demo = d.demo;
-        document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
-        document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
-        document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
-        document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
-        document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
-        eqChart.data.labels = demo.equity_curve.map(x => x.time);
-        eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
-        eqChart.update('none');
+      const demo = d.demo;
+      document.getElementById('eqVal').textContent = `$${(demo.starting_balance + demo.realized_pnl).toFixed(2)}`;
+      document.getElementById('pnlVal').textContent = `${demo.realized_pnl >= 0 ? '+' : ''}$${demo.realized_pnl.toFixed(4)}`;
+      document.getElementById('flVal').textContent = `$${demo.free_usdc.toFixed(2)} / $${demo.locked_usdc.toFixed(2)}`;
+      document.getElementById('feeVal').textContent = `$${demo.total_fees_paid.toFixed(4)}`;
+      document.getElementById('wlVal').textContent = `${demo.wins} / ${demo.losses}`;
+      eqChart.data.labels = demo.equity_curve.map(x => x.time);
+      eqChart.data.datasets[0].data = demo.equity_curve.map(x => x.equity);
+      eqChart.update('none');
 
-        document.getElementById('pairTable').innerHTML = d.pairs.length ? d.pairs.map(p => `
-          <tr>
-            <td class="py-2 font-bold">${p.asset} 15m <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(p.secs_left/60)}m ${p.secs_left%60}s left</span></td>
-            <td class="font-mono">$${p.k_yes_ask} + $${p.p_dn_ask} = <b>$${p.sum_a}</b></td>
-            <td class="font-mono">$${p.p_up_ask} + $${p.k_no_ask} = <b>$${p.sum_b}</b></td>
-            <td class="text-amber-300">$${p.best_fee}</td>
-            <td class="font-bold ${p.best_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${p.best_dir}: ${p.best_pct}% ($${p.best_usdc})</td>
-            <td class="space-x-1">
-              <button onclick="testPair('${p.asset}')" class="px-2 py-1 bg-emerald-600 rounded font-semibold">Shadow Test</button>
-              <a href="${p.kalshi_url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Kalshi</a>
-              <a href="${p.poly_url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Poly</a>
-            </td>
-          </tr>
-        `).join('') : '<tr><td colspan="6" class="py-4 text-center text-slate-500">Matching Kalshi & Polymarket 15m windows...</td></tr>';
+      document.getElementById('pairTable').innerHTML = d.pairs.length ? d.pairs.map(p => `
+        <tr>
+          <td class="py-2 font-bold">${p.asset} 15m <span class="block text-[10px] text-slate-400 font-normal">${Math.floor(p.secs_left/60)}m ${p.secs_left%60}s left</span></td>
+          <td class="font-mono">$${p.k_yes_ask} + $${p.p_dn_ask} = <b>$${p.sum_a}</b></td>
+          <td class="font-mono">$${p.p_up_ask} + $${p.k_no_ask} = <b>$${p.sum_b}</b></td>
+          <td class="text-amber-300">$${p.best_fee}</td>
+          <td class="font-bold ${p.best_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${p.best_dir}: ${p.best_pct}% ($${p.best_usdc})</td>
+          <td class="space-x-1">
+            <button onclick="testPair('${p.asset}')" class="px-2 py-1 bg-emerald-600 rounded font-semibold">Shadow Test</button>
+            <a href="${p.kalshi_url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Kalshi</a>
+            <a href="${p.poly_url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Poly</a>
+          </td>
+        </tr>
+      `).join('') : '<tr><td colspan="6" class="py-4 text-center text-slate-500">Matching Kalshi & Polymarket 15m windows...</td></tr>';
 
-        document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
-          <div class="p-2 bg-slate-800 rounded flex justify-between"><span><b>${p.asset}</b> (${p.dir})</span><span class="text-emerald-400">Est +$${p.expected_pnl}</span></div>
-        `).join('') : 'No open cross-venue pairs.';
-        document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
-        document.getElementById('histTable').innerHTML = d.history.map(h => `
-          <tr><td class="py-1.5">${h.entered_at}</td><td class="font-bold">${h.asset}</td><td>${h.dir}</td><td>$${h.cost_usdc}</td><td>${h.status}</td>
-          <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td></tr>
-        `).join('');
-      };
-      ws.onclose = () => setTimeout(connectWS, 2000);
+      document.getElementById('openPosBox').innerHTML = demo.open_positions.length ? demo.open_positions.map(p => `
+        <div class="p-2 bg-slate-800 rounded flex justify-between"><span><b>${p.asset}</b> (${p.dir})</span><span class="text-emerald-400">Est +$${p.expected_pnl}</span></div>
+      `).join('') : 'No open cross-venue pairs.';
+      document.getElementById('logsBox').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
+      document.getElementById('histTable').innerHTML = d.history.map(h => `
+        <tr><td class="py-1.5">${h.entered_at}</td><td class="font-bold">${h.asset}</td><td>${h.dir}</td><td>$${h.cost_usdc}</td><td>${h.status}</td>
+        <td class="font-bold ${h.pnl >= 0 ? 'text-emerald-400' : 'text-rose-400'}">${h.pnl >= 0 ? '+' : ''}$${h.pnl}</td></tr>
+      `).join('');
     }
+
+    async function fetchState() {
+      try {
+        const r = await fetch('/api/kalshi/state');
+        if (r.ok) renderData(await r.json());
+      } catch (e) {}
+    }
+
+    function connectWS() {
+      try {
+        const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/kalshi`);
+        ws.onmessage = (e) => { lastWsPush = Date.now(); renderData(JSON.parse(e.data)); };
+        ws.onclose = () => setTimeout(connectWS, 2500);
+      } catch (e) {}
+    }
+    fetchState();
     connectWS();
+    setInterval(() => { if (Date.now() - lastWsPush > 2500) fetchState(); }, 1500);
 
     async function saveConfig(tShadow = null) {
       if (!cfg) return;
@@ -174,10 +186,11 @@
           min_net_profit_pct: parseFloat(document.getElementById('minProfitInput').value),
         })
       });
+      fetchState();
     }
     function toggleShadow() { if (cfg) saveConfig(!cfg.shadow_active); }
-    async function resetDemo() { await fetch(`/api/kalshi/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); }
-    async function testPair(asset) { await fetch(`/api/kalshi/test/${asset}`, { method: 'POST' }); }
+    async function resetDemo() { await fetch(`/api/kalshi/reset?starting_balance=${document.getElementById('resetBalInput').value || 100}`, { method: 'POST' }); fetchState(); }
+    async function testPair(asset) { await fetch(`/api/kalshi/test/${asset}`, { method: 'POST' }); fetchState(); }
   </script>
 </body>
 </html>
