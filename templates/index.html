@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Polymarket 5m & 15m WebSocket Speed Engine</title>
+  <title>Polymarket 5m & 15m Shadow Live Bot</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
@@ -12,8 +12,8 @@
 
     <div class="flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 pb-4">
       <div>
-        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Speed Engine</h1>
-        <p class="text-xs text-slate-400">WebSocket Stream • Lower-Leg-First + Panic Exit • Demo & Real Wallet CSV P/L</p>
+        <h1 class="text-2xl font-bold text-sky-400">Polymarket 5m & 15m Shadow Live Engine</h1>
+        <p class="text-xs text-slate-400">25ms Real-Book Dress Rehearsal • Lower-First + Panic Exit • Demo & Real Wallet CSV P/L</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <span id="pingBadge" class="px-2.5 py-1 rounded text-xs bg-slate-800 text-slate-300">WS Age: -- ms</span>
@@ -27,7 +27,7 @@
     <div class="grid grid-cols-1 lg:grid-cols-4 gap-4">
       <div class="lg:col-span-3 bg-slate-900 border border-sky-500/30 rounded-xl p-4">
         <div class="flex flex-wrap justify-between items-center mb-3 gap-2">
-          <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">5m / 15m Live Demo Wallet (Auto-Settles at Window End)</h2>
+          <h2 class="text-sm font-bold uppercase tracking-wider text-sky-400">5m / 15m Shadow Live Wallet (No Real $ Needed)</h2>
           <div class="flex items-center gap-2">
             <input id="resetBalInput" type="number" value="100" class="w-20 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
             <button onclick="resetDemo()" class="px-3 py-1 bg-slate-700 hover:bg-slate-600 rounded text-xs font-semibold">Reset $</button>
@@ -55,10 +55,11 @@
           <input id="minProfitInput" type="number" step="0.1" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs" />
         </div>
         <div>
-          <label class="block text-xs text-slate-400 mb-1">Demo Execution Mode</label>
+          <label class="block text-xs text-slate-400 mb-1">Simulation Mode</label>
           <select id="modeSelect" class="w-full bg-slate-800 border border-slate-700 rounded px-2 py-1.5 text-xs">
-            <option value="taker_only">Instant Taker (Risk-Free after fees)</option>
-            <option value="maker_sim">0% Fee Maker Bid Spreads (Demo Only)</option>
+            <option value="shadow_live">Shadow Live (25ms Delay + Real Book + Panic Exit)</option>
+            <option value="taker_only">Instant Taker (Ideal No-Delay)</option>
+            <option value="maker_sim">0% Fee Maker Bid Spreads</option>
           </select>
         </div>
         <button onclick="saveConfig()" class="w-full bg-indigo-600 hover:bg-indigo-500 py-2 rounded font-semibold text-xs">Apply Settings</button>
@@ -87,11 +88,11 @@
 
     <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Open Demo Positions Waiting for 5m/15m Settlement</h2>
+        <h2 class="text-sm font-semibold mb-2">Open Positions Waiting for 5m/15m Settlement</h2>
         <div id="openPosBox" class="space-y-2 text-xs text-slate-400">No open bundles.</div>
       </div>
       <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
-        <h2 class="text-sm font-semibold mb-2">Live Engine & Panic-Exit Logs</h2>
+        <h2 class="text-sm font-semibold mb-2">Live Engine & Shadow Panic-Exit Logs</h2>
         <div id="logsBox" class="h-40 overflow-y-auto font-mono text-xs space-y-1 text-slate-400"></div>
       </div>
     </div>
@@ -99,7 +100,7 @@
     <!-- Ledger + CSV P/L Extractor -->
     <div class="bg-slate-900 border border-slate-800 rounded-xl p-4">
       <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
-        <h2 class="text-sm font-semibold">Settled 5m / 15m Demo Ledger & CSV P/L Extractor</h2>
+        <h2 class="text-sm font-semibold">Shadow & Demo Trade Ledger + CSV Extractor</h2>
         <div class="flex flex-wrap items-center gap-2">
           <a href="/api/export/demo.csv" class="px-3 py-1 bg-emerald-600 hover:bg-emerald-500 rounded text-xs font-semibold">Download Demo CSV</a>
           <input id="polyWalletInput" type="text" placeholder="0x... Polymarket Wallet" class="w-48 bg-slate-800 border border-slate-700 rounded px-2 py-1 text-xs font-mono" />
@@ -147,7 +148,7 @@
         document.getElementById('liveCapNote').textContent = `Live safety cap: $${d.max_live_stake.toFixed(2)} max per trade`;
 
         const btn = document.getElementById('demoBtn');
-        btn.textContent = cfg.freestyle_demo_active ? 'Demo Auto: ON' : 'Demo Auto: OFF';
+        btn.textContent = cfg.freestyle_demo_active ? 'Shadow Auto: ON' : 'Shadow Auto: OFF';
         btn.className = cfg.freestyle_demo_active ? 'px-3 py-2 rounded-lg font-bold bg-emerald-600 text-xs' : 'px-3 py-2 rounded-lg font-bold bg-slate-700 text-xs';
 
         const lBtn = document.getElementById('liveBtn');
@@ -173,7 +174,7 @@
             <td class="font-bold ${m.taker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-rose-400'}">${m.taker_net_pct}% ($${m.taker_net_usdc})</td>
             <td class="font-bold ${m.maker_net_pct >= cfg.min_net_profit_pct ? 'text-emerald-400' : 'text-slate-300'}">${m.maker_net_pct}% ($${m.up_bid}+$${m.dn_bid})</td>
             <td class="space-x-1">
-              <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Demo</button>
+              <button onclick="testTrade('${m.slug}')" class="px-2 py-1 bg-sky-600 rounded font-semibold">Shadow Test</button>
               <a href="${m.url}" target="_blank" class="px-2 py-1 bg-slate-700 rounded">Open</a>
             </td>
           </tr>
