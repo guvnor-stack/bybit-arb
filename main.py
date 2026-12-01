@@ -4,28 +4,37 @@ import io
 import json
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Optional
+from zoneinfo import ZoneInfo
 import httpx
 import websockets
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
-app = FastAPI(title="Polymarket 5m & 15m WebSocket Speed Engine")
+app = FastAPI(title="Polymarket Multi-Window Speed Engine (5m / 15m / 1h / 4h / <24h)")
 
 GAMMA_URL = "https://gamma-api.polymarket.com"
 CLOB_URL = "https://clob.polymarket.com"
 WS_MARKET_URL = "wss://ws-subscriptions-clob.polymarket.com/ws/market"
-ASSETS = ["btc", "eth", "sol", "xrp"]
-TIMEFRAMES = [("5m", 300), ("15m", 900)]
+
+FAST_ASSETS = ["btc", "eth", "sol", "xrp", "doge", "bnb", "hype"]
+HOURLY_ASSETS = [("btc", "bitcoin"), ("eth", "ethereum"), ("sol", "solana"), ("xrp", "xrp")]
+SHORT_TFS = [("5m", 300), ("15m", 900)]
+MID_TFS = [("4h", 14400)]
+
+try:
+    ET_TZ = ZoneInfo("America/New_York")
+except Exception:
+    ET_TZ = timezone(timedelta(hours=-5))
 
 class PolyConfig(BaseModel):
     freestyle_demo_active: bool = True
     demo_mode: str = "taker_only"
-    stake_per_trade_usdc: float = 10.0
-    min_net_profit_pct: float = 1.50
-    max_concurrent_trades: int = 4
+    stake_per_trade_usdc: float = 20.0
+    min_net_profit_pct: float = 0.85
+    max_concurrent_trades: int = 8
     scan_interval_sec: float = 0.5
 
 config = PolyConfig()
@@ -93,62 +102,116 @@ def simulate_clob_buy(asks_dict: Dict[str, float], shares_needed: float, fee_rat
         "total_cost": raw_cost + fee_cost,
     }
 
-async def fetch_active_fast_markets(client: httpx.AsyncClient) -> Dict[str, dict]:
+def parse_gamma_market(m: dict, slug: str, asset_label: str, tf_label: str) -> Optional[dict]:
+    if m.get("closed"):
+        return None
+    raw_tokens = m.get("clobTokenIds")
+    if not raw_tokens:
+        return None
+    token_ids = json.loads(raw_tokens) if isinstance(raw_tokens, str) else raw_tokens
+    if len(token_ids) != 2:
+        return None
+    fs = m.get("feeSchedule") or {}
+    fees_enabled = m.get("feesEnabled", False)
+    default_rate = 0.07 if (fees_enabled and tf_label in ("5m", "15m", "1h", "4h")) else (0.04 if fees_enabled else 0.0)
+    rate = float(fs.get("rate", default_rate))
+    exp = float(fs.get("exponent", 1))
+    end_dt = m.get("endDate")
+    if not end_dt:
+        return None
+    secs_left = max(0, int(datetime.fromisoformat(end_dt.replace("Z", "+00:00")).timestamp() - time.time()))
+    if secs_left <= 20:
+        return None
+    return {
+        "slug": slug,
+        "asset": asset_label,
+        "tf": tf_label,
+        "up_token": token_ids[0],
+        "down_token": token_ids[1],
+        "fee_rate": rate,
+        "fee_exp": exp,
+        "secs_left": secs_left,
+        "end_ts": time.time() + secs_left,
+        "url": f"https://polymarket.com/event/{slug}",
+    }
+
+async def fetch_all_fast_markets(client: httpx.AsyncClient) -> Dict[str, dict]:
     now = int(time.time())
-    slugs = []
-    for asset in ASSETS:
-        for tf, dur in TIMEFRAMES:
+    slug_jobs = []
+
+    # 1. Deterministic 5m & 15m across 7 coins
+    for asset in FAST_ASSETS:
+        for tf, dur in SHORT_TFS:
             t_start = (now // dur) * dur
-            slugs.append((asset, tf, f"{asset}-updown-{tf}-{t_start}"))
+            slug_jobs.append((asset.upper(), tf, f"{asset}-updown-{tf}-{t_start}"))
 
-    async def get_event(asset, tf, slug):
-        try:
-            r = await client.get(f"{GAMMA_URL}/events", params={"slug": slug}, timeout=6.0)
-            arr = r.json()
-            if not arr:
-                return None
-            ev = arr[0]
-            mkts = ev.get("markets") or []
-            if not mkts:
-                return None
-            m = mkts[0]
-            if m.get("closed"):
-                return None
-            token_ids = json.loads(m["clobTokenIds"]) if isinstance(m["clobTokenIds"], str) else m["clobTokenIds"]
-            if len(token_ids) < 2:
-                return None
-            fs = m.get("feeSchedule") or {}
-            fees_enabled = m.get("feesEnabled", True)
-            rate = float(fs.get("rate", 0.07 if fees_enabled else 0.0))
-            exp = float(fs.get("exponent", 1))
-            end_dt = m.get("endDate") or ev.get("endDate")
-            secs_left = 0
-            if end_dt:
-                secs_left = max(0, int(datetime.fromisoformat(end_dt.replace("Z", "+00:00")).timestamp() - time.time()))
-            return {
-                "slug": slug, "asset": asset.upper(), "tf": tf,
-                "up_token": token_ids[0], "down_token": token_ids[1],
-                "fee_rate": rate, "fee_exp": exp,
-                "secs_left": secs_left, "end_ts": time.time() + secs_left,
-                "url": f"https://polymarket.com/event/{slug}",
-            }
-        except Exception:
-            return None
+    # 2. Deterministic 4h across top 4 coins
+    for asset in ["btc", "eth", "sol", "xrp"]:
+        for tf, dur in MID_TFS:
+            t_start = (now // dur) * dur
+            slug_jobs.append((asset.upper(), tf, f"{asset}-updown-{tf}-{t_start}"))
 
-    res = await asyncio.gather(*[get_event(a, tf, s) for a, tf, s in slugs])
-    return {x["slug"]: x for x in res if x is not None}
+    # 3. Hourly (1h) ET-formatted slugs
+    et_now = datetime.now(ET_TZ)
+    month_str = et_now.strftime("%B").lower()
+    day_num = et_now.day
+    hr_12 = et_now.hour % 12 or 12
+    ampm = "am" if et_now.hour < 12 else "pm"
+    for ticker, full_name in HOURLY_ASSETS:
+        slug_jobs.append((ticker.upper(), "1h", f"{full_name}-up-or-down-{month_str}-{day_num}-{hr_12}{ampm}-et"))
+
+    sem = asyncio.Semaphore(12)
+
+    async def get_event(asset_lbl, tf_lbl, slug):
+        async with sem:
+            try:
+                r = await client.get(f"{GAMMA_URL}/events", params={"slug": slug}, timeout=6.0)
+                arr = r.json()
+                if not arr:
+                    return None
+                ev = arr[0]
+                mkts = ev.get("markets") or []
+                if not mkts:
+                    return None
+                return parse_gamma_market(mkts[0], slug, asset_lbl, tf_lbl)
+            except Exception:
+                return None
+
+    found = await asyncio.gather(*[get_event(a, tf, s) for a, tf, s in slug_jobs])
+    result = {x["slug"]: x for x in found if x is not None}
+
+    # 4. Bonus: Top Ending-Soon (<24h) general binary markets (often 0% fee!)
+    try:
+        r = await client.get(f"{GAMMA_URL}/markets", params={"active": "true", "closed": "false", "limit": 40, "order": "volume24hr", "ascending": "false"}, timeout=6.0)
+        added = 0
+        for m in (r.json() or []):
+            slug = m.get("slug") or ""
+            if not slug or slug in result:
+                continue
+            parsed = parse_gamma_market(m, slug, (m.get("question") or slug)[:12], "<24h")
+            if parsed and parsed["secs_left"] <= 86400:
+                result[slug] = parsed
+                added += 1
+                if added >= 8:
+                    break
+    except Exception:
+        pass
+
+    return result
 
 async def seed_initial_books(client: httpx.AsyncClient, token_ids: List[str]):
+    sem = asyncio.Semaphore(15)
     async def get_book(tid):
-        try:
-            r = await client.get(f"{CLOB_URL}/book", params={"token_id": tid}, timeout=5.0)
-            data = r.json()
-            local_books[tid] = {
-                "bids": {str(x["price"]): float(x["size"]) for x in (data.get("bids") or [])},
-                "asks": {str(x["price"]): float(x["size"]) for x in (data.get("asks") or [])},
-            }
-        except Exception:
-            pass
+        async with sem:
+            try:
+                r = await client.get(f"{CLOB_URL}/book", params={"token_id": tid}, timeout=5.0)
+                data = r.json()
+                local_books[tid] = {
+                    "bids": {str(x["price"]): float(x["size"]) for x in (data.get("bids") or [])},
+                    "asks": {str(x["price"]): float(x["size"]) for x in (data.get("asks") or [])},
+                }
+            except Exception:
+                pass
     await asyncio.gather(*[get_book(t) for t in token_ids])
 
 def apply_ws_event(msg: dict):
@@ -184,18 +247,15 @@ def evaluate_all_markets() -> List[dict]:
             b_dn = local_books.get(m["down_token"])
             if not b_up or not b_dn:
                 continue
-
             up_asks_valid = [float(p) for p, sz in b_up["asks"].items() if sz > 0]
             dn_asks_valid = [float(p) for p, sz in b_dn["asks"].items() if sz > 0]
             up_bids_valid = [float(p) for p, sz in b_up["bids"].items() if sz > 0]
             dn_bids_valid = [float(p) for p, sz in b_dn["bids"].items() if sz > 0]
-
             if not (up_asks_valid and dn_asks_valid and up_bids_valid and dn_bids_valid):
                 continue
 
             up_ask, dn_ask = min(up_asks_valid), min(dn_asks_valid)
             up_bid, dn_bid = max(up_bids_valid), max(dn_bids_valid)
-
             raw_ask_sum = up_ask + dn_ask
             raw_bid_sum = up_bid + dn_bid
             est_shares = config.stake_per_trade_usdc / max(raw_ask_sum, 0.01)
@@ -253,10 +313,13 @@ async def check_settlements(client: httpx.AsyncClient):
             still_open.append(pos)
             continue
         try:
-            r = await client.get(f"{GAMMA_URL}/events", params={"slug": pos["slug"]}, timeout=5.0)
+            url = f"{GAMMA_URL}/events" if pos["tf"] != "<24h" else f"{GAMMA_URL}/markets"
+            r = await client.get(url, params={"slug": pos["slug"]}, timeout=5.0)
             arr = r.json()
-            if arr and arr[0].get("markets") and arr[0]["markets"][0].get("closed"):
-                mkt = arr[0]["markets"][0]
+            mkt = None
+            if arr:
+                mkt = arr[0]["markets"][0] if (pos["tf"] != "<24h" and arr[0].get("markets")) else arr[0]
+            if mkt and mkt.get("closed"):
                 prices = json.loads(mkt["outcomePrices"]) if isinstance(mkt.get("outcomePrices"), str) else (mkt.get("outcomePrices") or ["0.5", "0.5"])
                 up_win, dn_win = float(prices[0]), float(prices[1])
                 if not (pos["up_filled"] and pos["dn_filled"]) and max(up_win, dn_win) < 0.99:
@@ -361,18 +424,18 @@ async def process_realtime_edge():
 
 async def ws_stream_worker():
     global active_markets_meta, last_ws_msg_ts
-    log_event("Starting Polymarket Live WebSocket Engine...")
+    log_event("Starting Multi-Window WebSocket Engine (5m/15m/1h/4h/<24h)...")
     async with httpx.AsyncClient() as client:
         while True:
             try:
                 current_window = int(time.time()) // 300
-                active_markets_meta = await fetch_active_fast_markets(client)
+                active_markets_meta = await fetch_all_fast_markets(client)
                 token_ids = []
                 for m in active_markets_meta.values():
                     token_ids.extend([m["up_token"], m["down_token"]])
 
                 if not token_ids:
-                    log_event("Waiting for active 5m/15m markets from Gamma...")
+                    log_event("Waiting for active markets...")
                     await asyncio.sleep(3)
                     continue
 
@@ -382,7 +445,7 @@ async def ws_stream_worker():
                 async with websockets.connect(WS_MARKET_URL, ping_interval=None, open_timeout=10) as ws:
                     await ws.send(json.dumps({"assets_ids": token_ids, "type": "market"}))
                     last_ws_msg_ts = time.time()
-                    log_event(f"WS Connected! Streaming {len(active_markets_meta)} live 5m/15m markets.")
+                    log_event(f"WS Connected! Streaming {len(active_markets_meta)} markets (5m/15m/1h/4h/<24h).")
 
                     async def pinger():
                         while True:
@@ -414,11 +477,12 @@ async def ws_stream_worker():
 
 def build_payload() -> dict:
     age = int((time.time() - last_ws_msg_ts) * 1000) if last_ws_msg_ts else 0
+    mkts = latest_markets or evaluate_all_markets()
     return {
         "config": config.model_dump(),
         "demo": demo_state,
         "latency_ms": age,
-        "markets": latest_markets or evaluate_all_markets(),
+        "markets": mkts[:20],
         "history": trade_history[:50],
         "logs": activity_logs[:30],
     }
