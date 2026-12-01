@@ -76,7 +76,7 @@ kalshi_demo = new_wallet(100.0)
 active_markets_meta: Dict[str, dict] = {}
 local_books: Dict[str, dict] = {}
 latest_poly_markets: List[dict] = []
-kalshi_markets_cache: Dict[str, dict] = {}   # asset -> metadata
+kalshi_markets_cache: Dict[str, dict] = {}
 latest_kalshi_pairs: List[dict] = []
 
 poly_history: List[dict] = []
@@ -127,7 +127,6 @@ def calc_poly_fee(shares: float, price: float, rate: float, exponent: float) -> 
 
 
 def calc_kalshi_fee(contracts: float, price: float) -> float:
-    """Kalshi official fee: 0.07 * C * P * (1 - P) rounded up to nearest cent."""
     if contracts <= 0 or price <= 0 or price >= 1:
         return 0.0
     raw = 0.07 * contracts * price * (1.0 - price)
@@ -174,10 +173,6 @@ def simulate_poly_sell(bids_list: List[dict], shares: float, fee_rate: float, ex
 
 
 def parse_kalshi_book(raw_json: dict) -> Tuple[List[Tuple[float, float]], List[Tuple[float, float]], List[Tuple[float, float]], List[Tuple[float, float]]]:
-    """
-    Kalshi returns bids only (yes_dollars & no_dollars).
-    A NO bid at P = YES ask at (1 - P). A YES bid at P = NO ask at (1 - P).
-    """
     fp = raw_json.get("orderbook_fp") or {}
     yb_raw = fp.get("yes_dollars") or []
     nb_raw = fp.get("no_dollars") or []
@@ -383,9 +378,10 @@ def evaluate_poly_markets() -> List[dict]:
     return out
 
 
-# ======================== POLYMARKET-ONLY SHADOW & LIVE ========================
+# ======================== POLYMARKET SIMULTANEOUS SHADOW & LIVE ========================
 
 async def enter_poly_shadow(mkt: dict):
+    """Fires BOTH UP and DOWN at the exact same millisecond (simultaneous 25ms check)."""
     slug, now_ts = mkt["slug"], time.time()
     if poly_cfg.demo_mode != "shadow_live":
         async with poly_lock:
@@ -418,35 +414,22 @@ async def enter_poly_shadow(mkt: dict):
             return
         poly_active_slugs.add(slug)
 
-    up_leg = {"label": "UP", "token": mkt["up_token"], "usdc": up_usdc, "price": mkt["up_ask"]}
-    dn_leg = {"label": "DOWN", "token": mkt["down_token"], "usdc": dn_usdc, "price": mkt["dn_ask"]}
-    low_leg, high_leg = (up_leg, dn_leg) if up_usdc <= dn_usdc else (dn_leg, up_leg)
+    async def check_leg(token: str, max_p: float):
+        r = await http_client.get(f"{CLOB_URL}/book", params={"token_id": token})
+        asks = {str(x["price"]): float(x["size"]) for x in (r.json().get("asks") or [])}
+        return simulate_poly_buy(asks, shares, mkt["fee_rate"], mkt["fee_exp"], max_p)
 
     try:
+        # Fire BOTH at once after single 25ms network travel time
         await asyncio.sleep(0.025)
-        r_low = await http_client.get(f"{CLOB_URL}/book", params={"token_id": low_leg["token"]})
-        low_asks = {str(x["price"]): float(x["size"]) for x in (r_low.json().get("asks") or [])}
-        low_fill = simulate_poly_buy(low_asks, shares, mkt["fee_rate"], mkt["fee_exp"], low_leg["price"])
-        if not low_fill:
-            async with poly_lock:
-                poly_active_slugs.discard(slug)
-                poly_cooldown[slug] = time.time() + 6
-                poly_history.insert(0, {
-                    "id": str(uuid.uuid4())[:6], "entered_at": time.strftime("%H:%M:%S"), "asset": mkt["asset"], "tf": mkt["tf"],
-                    "type": f"SHADOW ({low_leg['label']} 1st)", "shares": shares, "up_price": mkt["up_ask"], "dn_price": mkt["dn_ask"],
-                    "fees_usdc": 0.0, "cost_usdc": 0.0, "status": "SHADOW SAFE MISS (0% PnL)", "pnl": 0.0, "slug": slug,
-                })
-            log_poly(f"[SHADOW MISS] {mkt['asset']} {mkt['tf']} lower ({low_leg['label']}) vanished ($0 spent).")
-            return
+        up_fill, dn_fill = await asyncio.gather(
+            check_leg(mkt["up_token"], mkt["up_ask"]),
+            check_leg(mkt["down_token"], mkt["dn_ask"]),
+        )
 
-        await asyncio.sleep(0.025)
-        r_high = await http_client.get(f"{CLOB_URL}/book", params={"token_id": high_leg["token"]})
-        high_asks = {str(x["price"]): float(x["size"]) for x in (r_high.json().get("asks") or [])}
-        high_fill = simulate_poly_buy(high_asks, shares, mkt["fee_rate"], mkt["fee_exp"], high_leg["price"])
-
-        if high_fill:
-            total_cost = round(low_fill["total_cost"] + high_fill["total_cost"], 4)
-            total_fees = round(low_fill["fee_cost"] + high_fill["fee_cost"], 4)
+        if up_fill and dn_fill:
+            total_cost = round(up_fill["total_cost"] + dn_fill["total_cost"], 4)
+            total_fees = round(up_fill["fee_cost"] + dn_fill["fee_cost"], 4)
             async with poly_lock:
                 if poly_demo["free_usdc"] < total_cost:
                     poly_active_slugs.discard(slug)
@@ -456,19 +439,33 @@ async def enter_poly_shadow(mkt: dict):
                 poly_demo["total_fees_paid"] = round(poly_demo["total_fees_paid"] + total_fees, 4)
                 pos = {
                     "id": str(uuid.uuid4())[:6], "slug": slug, "asset": mkt["asset"], "tf": mkt["tf"],
-                    "type": f"SHADOW LIVE ({low_leg['label']} 1st)", "shares": shares,
+                    "type": "SHADOW BOTH-AT-ONCE", "shares": shares,
                     "up_price": mkt["up_ask"], "dn_price": mkt["dn_ask"], "cost_usdc": total_cost, "fees_usdc": total_fees,
                     "expected_pnl": round(shares - total_cost, 4), "settle_at": mkt["end_ts"], "entered_at": time.strftime("%H:%M:%S"),
                 }
                 poly_demo["open_positions"].append(pos)
-            log_poly(f"[SHADOW FILLED BOTH] {mkt['asset']} {mkt['tf']} | Cost: ${total_cost:.2f} -> Est +${pos['expected_pnl']:.2f}")
+            log_poly(f"[SHADOW BOTH FILLED] {mkt['asset']} {mkt['tf']} | Cost: ${total_cost:.2f} -> Est +${pos['expected_pnl']:.2f}")
+        elif not up_fill and not dn_fill:
+            async with poly_lock:
+                poly_active_slugs.discard(slug)
+                poly_cooldown[slug] = time.time() + 5
+                poly_history.insert(0, {
+                    "id": str(uuid.uuid4())[:6], "entered_at": time.strftime("%H:%M:%S"), "asset": mkt["asset"], "tf": mkt["tf"],
+                    "type": "SHADOW BOTH-AT-ONCE", "shares": shares, "up_price": mkt["up_ask"], "dn_price": mkt["dn_ask"],
+                    "fees_usdc": 0.0, "cost_usdc": 0.0, "status": "SHADOW SAFE MISS (0% PnL)", "pnl": 0.0, "slug": slug,
+                })
+            log_poly(f"[SHADOW SAFE MISS] {mkt['asset']} {mkt['tf']} both vanished ($0 spent).")
         else:
+            # Only ONE filled -> automatic Panic Exit on whichever side filled!
+            filled_lbl = "UP" if up_fill else "DOWN"
+            filled_tok = mkt["up_token"] if up_fill else mkt["down_token"]
+            filled_obj = up_fill or dn_fill
             await asyncio.sleep(0.025)
-            r_exit = await http_client.get(f"{CLOB_URL}/book", params={"token_id": low_leg["token"]})
+            r_exit = await http_client.get(f"{CLOB_URL}/book", params={"token_id": filled_tok})
             sell = simulate_poly_sell(r_exit.json().get("bids") or [], shares, mkt["fee_rate"], mkt["fee_exp"])
-            buy_cost = low_fill["total_cost"]
+            buy_cost = filled_obj["total_cost"]
             pnl = sell["net"] - buy_cost
-            fees = low_fill["fee_cost"] + sell["fee"]
+            fees = filled_obj["fee_cost"] + sell["fee"]
             async with poly_lock:
                 poly_active_slugs.discard(slug)
                 poly_cooldown[slug] = time.time() + 10
@@ -482,10 +479,10 @@ async def enter_poly_shadow(mkt: dict):
                 poly_demo["equity_curve"].append({"time": time.strftime("%H:%M:%S"), "equity": round(poly_demo["starting_balance"] + poly_demo["realized_pnl"], 2)})
                 poly_history.insert(0, {
                     "id": str(uuid.uuid4())[:6], "entered_at": time.strftime("%H:%M:%S"), "asset": mkt["asset"], "tf": mkt["tf"],
-                    "type": f"SHADOW ({low_leg['label']} 1st)", "shares": shares, "up_price": mkt["up_ask"], "dn_price": mkt["dn_ask"],
-                    "fees_usdc": round(fees, 4), "cost_usdc": round(buy_cost, 4), "status": "SHADOW PANIC EXIT", "pnl": round(pnl, 4), "slug": slug,
+                    "type": "SHADOW BOTH-AT-ONCE", "shares": shares, "up_price": mkt["up_ask"], "dn_price": mkt["dn_ask"],
+                    "fees_usdc": round(fees, 4), "cost_usdc": round(buy_cost, 4), "status": f"SHADOW PANIC EXIT ({filled_lbl})", "pnl": round(pnl, 4), "slug": slug,
                 })
-            log_poly(f"[SHADOW PANIC EXIT] Sold {low_leg['label']} @ ${sell['avg_price']:.3f} | PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
+            log_poly(f"[SHADOW PANIC EXIT] Sold {filled_lbl} @ ${sell['avg_price']:.3f} | PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
     except Exception as e:
         async with poly_lock:
             poly_active_slugs.discard(slug)
@@ -531,6 +528,7 @@ def _resp_filled(resp) -> bool:
 
 
 async def enter_live_poly(mkt: dict):
+    """Fires BOTH UP and DOWN FOK simultaneously via asyncio.gather + Panic Exit if only 1 fills."""
     if not (ENV_LIVE_UNLOCKED and poly_cfg.live_trading_active and live_client is not None):
         return
     now_ts, slug = time.time(), mkt["slug"]
@@ -545,33 +543,30 @@ async def enter_live_poly(mkt: dict):
         if shares < mkt.get("min_order_size", 5.0) or up_usdc < 1.0 or dn_usdc < 1.0:
             live_cooldown[slug] = now_ts + 5
             return
-        up_leg = {"label": "UP", "token": mkt["up_token"], "usdc": up_usdc, "price": mkt["up_ask"]}
-        dn_leg = {"label": "DOWN", "token": mkt["down_token"], "usdc": dn_usdc, "price": mkt["dn_ask"]}
-        low_leg, high_leg = (up_leg, dn_leg) if up_usdc <= dn_usdc else (dn_leg, up_leg)
         live_active_slugs[slug] = mkt["end_ts"]
 
-    try:
-        r1 = await live_client.place_market_order(asset_id=low_leg["token"], side="BUY", amount=f"{low_leg['usdc']:.2f}", max_price=f"{low_leg['price']:.2f}", order_type="FOK")
-    except Exception as e:
-        r1 = e
-    if not _resp_filled(r1):
+    up_resp, dn_resp = await asyncio.gather(
+        live_client.place_market_order(asset_id=mkt["up_token"], side="BUY", amount=f"{up_usdc:.2f}", max_price=f"{mkt['up_ask']:.2f}", order_type="FOK"),
+        live_client.place_market_order(asset_id=mkt["down_token"], side="BUY", amount=f"{dn_usdc:.2f}", max_price=f"{mkt['dn_ask']:.2f}", order_type="FOK"),
+        return_exceptions=True,
+    )
+    up_ok, dn_ok = _resp_filled(up_resp), _resp_filled(dn_resp)
+    if up_ok and dn_ok:
+        log_poly(f"[LIVE BOTH FILLED] {mkt['asset']} {mkt['tf']}!")
+    elif not up_ok and not dn_ok:
         live_active_slugs.pop(slug, None)
         live_cooldown[slug] = time.time() + 5
-        log_poly(f"[LIVE SAFE MISS] Lower ({low_leg['label']}) missed ($0 spent).")
-        return
-    try:
-        r2 = await live_client.place_market_order(asset_id=high_leg["token"], side="BUY", amount=f"{high_leg['usdc']:.2f}", max_price=f"{high_leg['price']:.2f}", order_type="FOK")
-    except Exception as e:
-        r2 = e
-    if _resp_filled(r2):
-        log_poly(f"[LIVE SUCCESS] Both legs filled on {mkt['asset']} {mkt['tf']}!")
+        log_poly(f"[LIVE SAFE MISS] Neither leg filled on {mkt['asset']} {mkt['tf']} ($0 spent).")
     else:
-        sh = float(getattr(r1, "size_matched", None) or getattr(r1, "taking_amount", None) or shares)
+        tok = mkt["up_token"] if up_ok else mkt["down_token"]
+        lbl = "UP" if up_ok else "DOWN"
+        resp_obj = up_resp if up_ok else dn_resp
+        sh = float(getattr(resp_obj, "size_matched", None) or getattr(resp_obj, "taking_amount", None) or shares)
         for attempt in range(1, 4):
             try:
-                sr = await live_client.place_market_order(asset_id=low_leg["token"], side="SELL", shares=f"{sh:.2f}", min_price="0.01", order_type="FAK")
+                sr = await live_client.place_market_order(asset_id=tok, side="SELL", shares=f"{sh:.2f}", min_price="0.01", order_type="FAK")
                 if getattr(sr, "ok", False):
-                    log_poly(f"[LIVE PANIC EXIT OK] Sold {low_leg['label']} on attempt {attempt}!")
+                    log_poly(f"[LIVE PANIC EXIT OK] Sold {lbl} on attempt {attempt}!")
                     break
             except Exception:
                 pass
@@ -580,7 +575,7 @@ async def enter_live_poly(mkt: dict):
         live_cooldown[slug] = time.time() + 10
 
 
-# ======================== KALSHI x POLYMARKET ARB ENGINE ========================
+# ======================== KALSHI x POLYMARKET SIMULTANEOUS ENGINE ========================
 
 async def refresh_kalshi_15m_markets():
     global kalshi_markets_cache
@@ -591,7 +586,6 @@ async def refresh_kalshi_15m_markets():
             mkts = r.json().get("markets") or []
             if not mkts:
                 continue
-            # Pick soonest-closing open window
             mkts.sort(key=lambda x: x.get("close_time") or "")
             m = mkts[0]
             close_dt = m.get("close_time")
@@ -599,11 +593,8 @@ async def refresh_kalshi_15m_markets():
             if end_ts - time.time() <= 20:
                 continue
             new_cache[asset] = {
-                "asset": asset,
-                "ticker": m["ticker"],
-                "title": m.get("title") or f"{asset} 15m Up/Down",
-                "end_ts": end_ts,
-                "url": f"https://kalshi.com/markets/{series.lower()}",
+                "asset": asset, "ticker": m["ticker"], "title": m.get("title") or f"{asset} 15m",
+                "end_ts": end_ts, "url": f"https://kalshi.com/markets/{series.lower()}",
             }
         except Exception:
             continue
@@ -612,84 +603,62 @@ async def refresh_kalshi_15m_markets():
 
 async def scan_kalshi_poly_pairs():
     global latest_kalshi_pairs, kalshi_latency_ms
-    if not kalshi_markets_cache:
+    if not kalshi_markets_cache or any(time.time() > v["end_ts"] - 15 for v in kalshi_markets_cache.values()):
         await refresh_kalshi_15m_markets()
-    else:
-        # Refresh if any cached Kalshi market is close to expiry
-        if any(time.time() > v["end_ts"] - 15 for v in kalshi_markets_cache.values()):
-            await refresh_kalshi_15m_markets()
 
     poly_15m_map = {m["asset"]: m for m in latest_poly_markets if m["tf"] == "15m"}
     t0 = time.time()
 
     async def eval_pair(asset: str, km: dict) -> Optional[dict]:
         pm = poly_15m_map.get(asset)
-        if not pm:
-            return None
-        # Ensure we match the exact same 15-minute window
-        if abs(km["end_ts"] - pm["end_ts"]) > 120:
+        if not pm or abs(km["end_ts"] - pm["end_ts"]) > 120:
             return None
         try:
             r = await http_client.get(f"{KALSHI_API_URL}/markets/{km['ticker']}/orderbook", timeout=5.0)
-            k_yes_asks, k_no_asks, k_yes_bids, k_no_bids = parse_kalshi_book(r.json())
+            k_yes_asks, k_no_asks, _, _ = parse_kalshi_book(r.json())
             if not (k_yes_asks and k_no_asks):
                 return None
-            b_up = local_books.get(pm["up_token"])
-            b_dn = local_books.get(pm["down_token"])
+            b_up, b_dn = local_books.get(pm["up_token"]), local_books.get(pm["down_token"])
             if not b_up or not b_dn:
                 return None
 
-            k_yes_ask = k_yes_asks[0][0]
-            k_no_ask = k_no_asks[0][0]
-            p_up_ask = pm["up_ask"]
-            p_dn_ask = pm["dn_ask"]
+            k_yes_ask, k_no_ask = k_yes_asks[0][0], k_no_asks[0][0]
+            p_up_ask, p_dn_ask = pm["up_ask"], pm["dn_ask"]
 
-            # Direction A: Buy YES on Kalshi + Buy DOWN on Polymarket
             raw_a = k_yes_ask + p_dn_ask
             sh_a = max(5.0, round(kalshi_cfg.stake_per_trade_usdc / max(raw_a, 0.01), 2))
-            ka_sim = simulate_kalshi_buy(k_yes_asks, sh_a)
-            pa_sim = simulate_poly_buy(b_dn["asks"], sh_a, pm["fee_rate"], pm["fee_exp"])
+            ka_sim, pa_sim = simulate_kalshi_buy(k_yes_asks, sh_a), simulate_poly_buy(b_dn["asks"], sh_a, pm["fee_rate"], pm["fee_exp"])
             net_pct_a, net_usdc_a, cost_a, fee_a = -99.0, 0.0, 0.0, 0.0
             if ka_sim and pa_sim:
-                cost_a = ka_sim["total_cost"] + pa_sim["total_cost"]
-                fee_a = ka_sim["fee_cost"] + pa_sim["fee_cost"]
+                cost_a, fee_a = ka_sim["total_cost"] + pa_sim["total_cost"], ka_sim["fee_cost"] + pa_sim["fee_cost"]
                 net_usdc_a = sh_a - cost_a
                 net_pct_a = (net_usdc_a / cost_a) * 100
 
-            # Direction B: Buy UP on Polymarket + Buy NO on Kalshi
             raw_b = p_up_ask + k_no_ask
             sh_b = max(5.0, round(kalshi_cfg.stake_per_trade_usdc / max(raw_b, 0.01), 2))
-            pb_sim = simulate_poly_buy(b_up["asks"], sh_b, pm["fee_rate"], pm["fee_exp"])
-            kb_sim = simulate_kalshi_buy(k_no_asks, sh_b)
+            pb_sim, kb_sim = simulate_poly_buy(b_up["asks"], sh_b, pm["fee_rate"], pm["fee_exp"]), simulate_kalshi_buy(k_no_asks, sh_b)
             net_pct_b, net_usdc_b, cost_b, fee_b = -99.0, 0.0, 0.0, 0.0
             if pb_sim and kb_sim:
-                cost_b = pb_sim["total_cost"] + kb_sim["total_cost"]
-                fee_b = pb_sim["fee_cost"] + kb_sim["fee_cost"]
+                cost_b, fee_b = pb_sim["total_cost"] + kb_sim["total_cost"], pb_sim["fee_cost"] + kb_sim["fee_cost"]
                 net_usdc_b = sh_b - cost_b
                 net_pct_b = (net_usdc_b / cost_b) * 100
 
-            best_dir = "K_YES + P_DN" if net_pct_a >= net_pct_b else "P_UP + K_NO"
-            best_pct = max(net_pct_a, net_pct_b)
-            best_usdc = net_usdc_a if net_pct_a >= net_pct_b else net_usdc_b
-            best_cost = cost_a if net_pct_a >= net_pct_b else cost_b
-            best_fee = fee_a if net_pct_a >= net_pct_b else fee_b
-            best_sh = sh_a if net_pct_a >= net_pct_b else sh_b
-
+            best_a = net_pct_a >= net_pct_b
             return {
-                "asset": asset,
-                "kalshi_ticker": km["ticker"],
-                "poly_slug": pm["slug"],
-                "poly_up_token": pm["up_token"],
-                "poly_dn_token": pm["down_token"],
-                "poly_fee_rate": pm["fee_rate"],
-                "poly_fee_exp": pm["fee_exp"],
+                "asset": asset, "kalshi_ticker": km["ticker"], "poly_slug": pm["slug"],
+                "poly_up_token": pm["up_token"], "poly_dn_token": pm["down_token"],
+                "poly_fee_rate": pm["fee_rate"], "poly_fee_exp": pm["fee_exp"],
                 "secs_left": max(0, int(min(km["end_ts"], pm["end_ts"]) - time.time())),
                 "end_ts": min(km["end_ts"], pm["end_ts"]),
                 "k_yes_ask": round(k_yes_ask, 4), "k_no_ask": round(k_no_ask, 4),
                 "p_up_ask": round(p_up_ask, 4), "p_dn_ask": round(p_dn_ask, 4),
                 "sum_a": round(raw_a, 4), "sum_b": round(raw_b, 4),
-                "best_dir": best_dir, "best_pct": round(best_pct, 2), "best_usdc": round(best_usdc, 4),
-                "best_cost": round(best_cost, 4), "best_fee": round(best_fee, 4), "best_shares": round(best_sh, 2),
+                "best_dir": "K_YES + P_DN" if best_a else "P_UP + K_NO",
+                "best_pct": round(net_pct_a if best_a else net_pct_b, 2),
+                "best_usdc": round(net_usdc_a if best_a else net_usdc_b, 4),
+                "best_cost": round(cost_a if best_a else cost_b, 4),
+                "best_fee": round(fee_a if best_a else fee_b, 4),
+                "best_shares": round(sh_a if best_a else sh_b, 2),
                 "kalshi_url": km["url"], "poly_url": pm["url"],
             }
         except Exception:
@@ -709,12 +678,10 @@ async def scan_kalshi_poly_pairs():
 
 async def enter_kalshi_poly_shadow(pair: dict):
     """
-    Cross-Venue Shadow Live (Kalshi x Polymarket):
-    Always fires the LOWER dollar leg FIRST (25ms delay + live book re-check).
-    If higher leg on the 2nd venue vanished 25ms later -> Panic-Exit lower leg into live bids!
+    Fires Kalshi AND Polymarket AT THE EXACT SAME TIME (single 25ms travel check).
+    If only one exchange fills -> automatically panic-exits that side immediately!
     """
-    pair_key = f"{pair['kalshi_ticker']}|{pair['poly_slug']}"
-    now_ts = time.time()
+    pair_key, now_ts = f"{pair['kalshi_ticker']}|{pair['poly_slug']}", time.time()
 
     async with kalshi_lock:
         if pair_key in kalshi_active_pairs or len(kalshi_demo["open_positions"]) >= kalshi_cfg.max_concurrent_trades:
@@ -734,38 +701,24 @@ async def enter_kalshi_poly_shadow(pair: dict):
             return
         kalshi_active_pairs.add(pair_key)
 
-    low_leg, high_leg = (k_leg, p_leg) if k_leg["usdc"] <= p_leg["usdc"] else (p_leg, k_leg)
+    async def check_kalshi():
+        r = await http_client.get(f"{KALSHI_API_URL}/markets/{pair['kalshi_ticker']}/orderbook")
+        y_asks, n_asks, _, _ = parse_kalshi_book(r.json())
+        return simulate_kalshi_buy(y_asks if k_leg["side"] == "YES" else n_asks, shares, k_leg["price"])
 
-    async def check_fill(leg: dict):
-        await asyncio.sleep(0.025)
-        if leg["venue"] == "KALSHI":
-            r = await http_client.get(f"{KALSHI_API_URL}/markets/{pair['kalshi_ticker']}/orderbook")
-            y_asks, n_asks, _, _ = parse_kalshi_book(r.json())
-            asks = y_asks if leg["side"] == "YES" else n_asks
-            return simulate_kalshi_buy(asks, shares, leg["price"])
-        else:
-            r = await http_client.get(f"{CLOB_URL}/book", params={"token_id": leg["token"]})
-            asks = {str(x["price"]): float(x["size"]) for x in (r.json().get("asks") or [])}
-            return simulate_poly_buy(asks, shares, pair["poly_fee_rate"], pair["poly_fee_exp"], leg["price"])
+    async def check_poly():
+        r = await http_client.get(f"{CLOB_URL}/book", params={"token_id": p_leg["token"]})
+        asks = {str(x["price"]): float(x["size"]) for x in (r.json().get("asks") or [])}
+        return simulate_poly_buy(asks, shares, pair["poly_fee_rate"], pair["poly_fee_exp"], p_leg["price"])
 
     try:
-        low_fill = await check_fill(low_leg)
-        if not low_fill:
-            async with kalshi_lock:
-                kalshi_active_pairs.discard(pair_key)
-                kalshi_cooldown[pair_key] = time.time() + 6
-                kalshi_history.insert(0, {
-                    "entered_at": time.strftime("%H:%M:%S"), "asset": pair["asset"], "dir": pair["best_dir"],
-                    "shares": shares, "fees_usdc": 0.0, "cost_usdc": 0.0,
-                    "status": f"SAFE MISS ({low_leg['venue']} {low_leg['side']})", "pnl": 0.0,
-                })
-            log_kalshi(f"[MISS] {pair['asset']} {low_leg['venue']} {low_leg['side']} vanished ($0 spent).")
-            return
+        # Fire BOTH exchanges simultaneously!
+        await asyncio.sleep(0.025)
+        k_fill, p_fill = await asyncio.gather(check_kalshi(), check_poly())
 
-        high_fill = await check_fill(high_leg)
-        if high_fill:
-            total_cost = round(low_fill["total_cost"] + high_fill["total_cost"], 4)
-            total_fees = round(low_fill["fee_cost"] + high_fill["fee_cost"], 4)
+        if k_fill and p_fill:
+            total_cost = round(k_fill["total_cost"] + p_fill["total_cost"], 4)
+            total_fees = round(k_fill["fee_cost"] + p_fill["fee_cost"], 4)
             async with kalshi_lock:
                 if kalshi_demo["free_usdc"] < total_cost:
                     kalshi_active_pairs.discard(pair_key)
@@ -780,20 +733,34 @@ async def enter_kalshi_poly_shadow(pair: dict):
                     "expected_pnl": round(shares - total_cost, 4), "settle_at": pair["end_ts"], "entered_at": time.strftime("%H:%M:%S"),
                 }
                 kalshi_demo["open_positions"].append(pos)
-            log_kalshi(f"[BOTH FILLED] {pair['asset']} ({pair['best_dir']}) | Cost: ${total_cost:.2f} -> Est +${pos['expected_pnl']:.2f}")
+            log_kalshi(f"[BOTH FILLED SIMULTANEOUSLY] {pair['asset']} ({pair['best_dir']}) | Cost: ${total_cost:.2f} -> Est +${pos['expected_pnl']:.2f}")
+        elif not k_fill and not p_fill:
+            async with kalshi_lock:
+                kalshi_active_pairs.discard(pair_key)
+                kalshi_cooldown[pair_key] = time.time() + 5
+                kalshi_history.insert(0, {
+                    "entered_at": time.strftime("%H:%M:%S"), "asset": pair["asset"], "dir": pair["best_dir"],
+                    "shares": shares, "fees_usdc": 0.0, "cost_usdc": 0.0, "status": "SAFE MISS (BOTH)", "pnl": 0.0,
+                })
+            log_kalshi(f"[SAFE MISS] {pair['asset']} both moved before arrival ($0 spent).")
         else:
+            # Only one filled -> panic exit whichever venue filled!
             await asyncio.sleep(0.025)
-            if low_leg["venue"] == "KALSHI":
+            if k_fill:
+                filled_leg = k_leg
+                fill_obj = k_fill
                 r_ex = await http_client.get(f"{KALSHI_API_URL}/markets/{pair['kalshi_ticker']}/orderbook")
                 _, _, y_bids, n_bids = parse_kalshi_book(r_ex.json())
-                sell = simulate_kalshi_sell(y_bids if low_leg["side"] == "YES" else n_bids, shares)
+                sell = simulate_kalshi_sell(y_bids if k_leg["side"] == "YES" else n_bids, shares)
             else:
-                r_ex = await http_client.get(f"{CLOB_URL}/book", params={"token_id": low_leg["token"]})
+                filled_leg = p_leg
+                fill_obj = p_fill
+                r_ex = await http_client.get(f"{CLOB_URL}/book", params={"token_id": p_leg["token"]})
                 sell = simulate_poly_sell(r_ex.json().get("bids") or [], shares, pair["poly_fee_rate"], pair["poly_fee_exp"])
 
-            buy_cost = low_fill["total_cost"]
+            buy_cost = fill_obj["total_cost"]
             pnl = sell["net"] - buy_cost
-            fees = low_fill["fee_cost"] + sell["fee"]
+            fees = fill_obj["fee_cost"] + sell["fee"]
             async with kalshi_lock:
                 kalshi_active_pairs.discard(pair_key)
                 kalshi_cooldown[pair_key] = time.time() + 10
@@ -808,9 +775,9 @@ async def enter_kalshi_poly_shadow(pair: dict):
                 kalshi_history.insert(0, {
                     "entered_at": time.strftime("%H:%M:%S"), "asset": pair["asset"], "dir": pair["best_dir"],
                     "shares": shares, "fees_usdc": round(fees, 4), "cost_usdc": round(buy_cost, 4),
-                    "status": f"PANIC EXIT ({low_leg['venue']})", "pnl": round(pnl, 4),
+                    "status": f"PANIC EXIT ({filled_leg['venue']})", "pnl": round(pnl, 4),
                 })
-            log_kalshi(f"[PANIC EXIT] {high_leg['venue']} vanished -> Sold {low_leg['venue']} @ ${sell['avg_price']:.3f} | PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
+            log_kalshi(f"[PANIC EXIT] Sold {filled_leg['venue']} @ ${sell['avg_price']:.3f} | PnL: {'+' if pnl >= 0 else ''}${pnl:.4f}")
     except Exception as e:
         async with kalshi_lock:
             kalshi_active_pairs.discard(pair_key)
@@ -819,7 +786,6 @@ async def enter_kalshi_poly_shadow(pair: dict):
 
 
 async def check_kalshi_settlements():
-    """Checks BOTH Kalshi and Polymarket outcomes so even Oracle Splits are caught honestly!"""
     now_ts = time.time()
     async with kalshi_lock:
         snap = list(kalshi_demo["open_positions"])
@@ -851,7 +817,7 @@ async def check_kalshi_settlements():
 
             payout = pos["shares"] * legs_won
             pnl = payout - pos["cost_usdc"]
-            status_lbl = "SETTLED ($1.00/pair)" if legs_won == 2 else (f"ORACLE SPLIT ({legs_won}/2 WON!)" if legs_won == 0 else "ORACLE SPLIT (BOTH WON!)")
+            status_lbl = "SETTLED ($1.00/pair)" if legs_won == 2 else f"ORACLE SPLIT ({legs_won}/2 WON!)"
 
             async with kalshi_lock:
                 if pos in kalshi_demo["open_positions"]:
@@ -1010,6 +976,14 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Polymarket + Kalshi Arbitrage Engine", lifespan=lifespan)
 
 
+def load_template(filename: str) -> HTMLResponse:
+    for path in (f"templates/{filename}", filename):
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as f:
+                return HTMLResponse(f.read())
+    return HTMLResponse(f"<h3>Missing file: templates/{filename}</h3><p>Create templates/{filename} on GitHub.</p>", status_code=404)
+
+
 @app.api_route("/health", methods=["GET", "HEAD"])
 async def health():
     return {"status": "alive"}
@@ -1017,14 +991,12 @@ async def health():
 
 @app.get("/")
 async def poly_dashboard():
-    with open("templates/index.html", "r", encoding="utf-8") as f:
-        return HTMLResponse(f.read())
+    return load_template("index.html")
 
 
 @app.get("/kalshi")
 async def kalshi_dashboard():
-    with open("templates/kalshi.html", "r", encoding="utf-8") as f:
-        return HTMLResponse(f.read())
+    return load_template("kalshi.html")
 
 
 def rows_to_csv_response(rows: List[dict], filename: str, priority_cols: List[str]) -> StreamingResponse:
@@ -1101,70 +1073,4 @@ async def update_poly_cfg(new_cfg: PolyConfig):
 
 @app.post("/api/kalshi/config")
 async def update_kalshi_cfg(new_cfg: KalshiArbConfig):
-    global kalshi_cfg
-    kalshi_cfg = new_cfg
-    log_kalshi(f"Config updated | Stake: ${kalshi_cfg.stake_per_trade_usdc} | MinProfit: {kalshi_cfg.min_net_profit_pct}%")
-    return {"status": "ok"}
-
-
-@app.post("/api/demo/reset")
-async def reset_poly(starting_balance: float = 100.0):
-    async with poly_lock:
-        poly_demo.update(new_wallet(starting_balance))
-        poly_active_slugs.clear()
-        poly_cooldown.clear()
-        poly_history.clear()
-    return {"status": "ok"}
-
-
-@app.post("/api/kalshi/reset")
-async def reset_kalshi(starting_balance: float = 100.0):
-    async with kalshi_lock:
-        kalshi_demo.update(new_wallet(starting_balance))
-        kalshi_active_pairs.clear()
-        kalshi_cooldown.clear()
-        kalshi_history.clear()
-    log_kalshi(f"Kalshi x Poly wallet reset to ${starting_balance:.2f}")
-    return {"status": "ok"}
-
-
-@app.post("/api/test/{slug}")
-async def test_poly(slug: str):
-    m = next((x for x in latest_poly_markets if x["slug"] == slug), None)
-    if m:
-        asyncio.create_task(enter_poly_shadow(m))
-    return {"status": "ok" if m else "error"}
-
-
-@app.post("/api/kalshi/test/{asset}")
-async def test_kalshi(asset: str):
-    p = next((x for x in latest_kalshi_pairs if x["asset"] == asset.upper()), None)
-    if p:
-        asyncio.create_task(enter_kalshi_poly_shadow(p))
-    return {"status": "ok" if p else "error"}
-
-
-@app.websocket("/ws")
-async def ws_poly(websocket: WebSocket):
-    await websocket.accept()
-    poly_ws_clients.append(websocket)
-    try:
-        await websocket.send_json(build_poly_payload())
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        if websocket in poly_ws_clients:
-            poly_ws_clients.remove(websocket)
-
-
-@app.websocket("/ws/kalshi")
-async def ws_kalshi(websocket: WebSocket):
-    await websocket.accept()
-    kalshi_ws_clients.append(websocket)
-    try:
-        await websocket.send_json(build_kalshi_payload())
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        if websocket in kalshi_ws_clients:
-            kalshi_ws_clients.remove(websocket)
+    gl
